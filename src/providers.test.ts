@@ -139,6 +139,7 @@ describe("optional Claude connection", () => {
             return null;
         });
         await app.confirmProviderSelection();
+        expect(invoke).toHaveBeenCalledWith("select_agent_provider", { selection: "codex" });
         expect(set).toHaveBeenCalledWith("providerSelection", "codex");
         expect(set).toHaveBeenCalledWith("ccAnalyticsEnabled", true);
         expect(app.showProviderSetup.value).toBe(false);
@@ -147,6 +148,17 @@ describe("optional Claude connection", () => {
         expect(html).toContain('aria-label="Codex"');
         expect(html).toContain(state === "failed" ? "codexLimitsFailed" : "codexLimitsPending");
         if (state === "failed") expect(html).toContain("read failed");
+    });
+
+    it("keeps setup open and does not persist a selection if applying roles fails", async () => {
+        const app = setup();
+        app.providerSelection.value = "codex";
+        invoke.mockRejectedValue(new Error("cannot save roles"));
+        await app.confirmProviderSelection();
+        expect(app.savedProviderSelection.value).toBeNull();
+        expect(set).not.toHaveBeenCalled();
+        expect(app.providerSelectionError.value).toContain("cannot save roles");
+        expect(app.providerSelectionBusy.value).toBe(false);
     });
 
     it("shows a saved Codex selection without reopening setup when limits are absent", async () => {

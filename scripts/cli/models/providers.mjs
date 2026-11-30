@@ -30,12 +30,12 @@ export function openAiCost(model, usage, profile = {}) {
 }
 
 export class Provider {
-  constructor(definition) { Object.assign(this, definition); Object.freeze(this.models); Object.freeze(this); }
+  constructor(definition) { Object.assign(this, definition); Object.freeze(this); }
 }
 
 export const PROVIDERS = Object.freeze({
-  anthropic: new Provider({ id: "anthropic", label: "Anthropic", engine: CLAUDE_CODE_ENGINE, models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"], cost: (_m, _u, parsed) => parsed?.costUsd ?? null }),
-  openai: new Provider({ id: "openai", label: "OpenAI", engine: CODEX_ENGINE, models: ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"], cost: openAiCost }),
+  anthropic: new Provider({ id: "anthropic", label: "Anthropic", engine: CLAUDE_CODE_ENGINE, cost: (_m, _u, parsed) => parsed?.costUsd ?? null }),
+  openai: new Provider({ id: "openai", label: "OpenAI", engine: CODEX_ENGINE, cost: openAiCost }),
 });
 
 export function getProvider(value) {

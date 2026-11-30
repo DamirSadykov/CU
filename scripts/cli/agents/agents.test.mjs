@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,10 +14,13 @@ import {
   readAgentConfig,
   resolveDuty,
   saveAgentConfig,
+  selectAgentProvider,
+  run,
   criticMode,
   criticRunsAsAgent,
 } from "./agents.mjs";
 import { dutyModeReader } from "./duty-mode.mjs";
+import * as catalogs from "./model-catalog.mjs";
 
 describe("lifecycle duty map", () => {
   let dir;
@@ -39,6 +42,84 @@ describe("lifecycle duty map", () => {
     expect(resolveDuty("critic")).toMatchObject({ mode: "session", provider: "anthropic", model: "claude-sonnet-5-5" });
     expect(resolveDuty("architect")).toMatchObject({ mode: "agent", provider: "anthropic", model: "claude-opus-5-5" });
     expect(resolveDuty("review")).toMatchObject({ mode: "agent", provider: "anthropic", model: "claude-opus-5-5" });
+  });
+
+  it.each([["codex", "openai"], ["claude", "anthropic"]])("applies %s to every duty and risk route", (selection, provider) => {
+    const cfg = emptyAgentConfig();
+    cfg.duties.worker.mode = "always";
+    cfg.duties.worker.instructions = "custom instructions";
+    cfg.duties.worker.candidates.unshift({ provider, model: "custom-model", output_cost_per_million: 12 });
+    cfg.routes.high = { worker: [{ provider: provider === "openai" ? "anthropic" : "openai", model: "other-model" }] };
+    saveAgentConfig(cfg);
+    selectAgentProvider(selection);
+    const saved = readAgentConfig();
+    for (const duty of Object.keys(saved.duties)) {
+      expect(saved.duties[duty].candidates.every(c => c.provider === provider)).toBe(true);
+      expect(resolveDuty(duty).provider).toBe(provider);
+      expect(resolveDuty(duty, undefined, { risk: "high" }).provider).toBe(provider);
+    }
+    expect(saved.duties.worker).toMatchObject({ mode: "always", instructions: "custom instructions" });
+    expect(saved.duties.worker.candidates[0]).toEqual({ provider, model: "custom-model", output_cost_per_million: 12 });
+    expect(saved.routes.high.worker).toEqual(saved.duties.worker.candidates);
+    selectAgentProvider(selection);
+    expect(readAgentConfig()).toEqual(saved);
+  });
+
+  it("initializes Codex-only roles on a new profile and preserves assignments for both", () => {
+    selectAgentProvider("codex");
+    const saved = readAgentConfig();
+    expect(Object.values(saved.duties).every(d => d.candidates.length === 1 && d.candidates[0].provider === "openai")).toBe(true);
+    selectAgentProvider("both");
+    expect(readAgentConfig()).toEqual(saved);
+  });
+
+  it("refuses invalid selections and unreadable profiles without replacing them", () => {
+    expect(() => selectAgentProvider("unknown")).toThrow();
+    mkdirSync(path.dirname(agentsPath()), { recursive: true });
+    writeFileSync(agentsPath(), "{broken");
+    expect(() => selectAgentProvider("codex")).toThrow();
+    expect(readFileSync(agentsPath(), "utf8")).toBe("{broken");
+    writeFileSync(agentsPath(), JSON.stringify({ version: 5, duties: {} }));
+    expect(() => selectAgentProvider("codex")).toThrow("invalid agents.json");
+    expect(JSON.parse(readFileSync(agentsPath(), "utf8"))).toEqual({ version: 5, duties: {} });
+  });
+
+  it("targets the selected app profile and backs up legacy assignments", () => {
+    const file = path.join(dir, "com.cu.preview", "agents.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const legacy = { version: 4, duties: { worker: { provider: "openai", model: "gpt-5.6-sol", mode: "always" } } };
+    writeFileSync(file, JSON.stringify(legacy));
+    run(["select-provider", "codex", "--file", file]);
+    expect(existsSync(agentsPath())).toBe(false);
+    expect(JSON.parse(readFileSync(path.join(path.dirname(file), "agents.v4.bak.json"), "utf8"))).toEqual(legacy);
+    expect(JSON.parse(readFileSync(file, "utf8")).duties.worker.candidates).toEqual([{ provider: "openai", model: "gpt-5.6-sol" }]);
+  });
+
+  it("keeps selected models and routes in v5 without consulting an installed CLI", () => {
+    const cfg = emptyAgentConfig();
+    cfg.duties.worker.candidates[0] = { provider: "openai", model: "future-model" };
+    cfg.routes.high = { worker: [{ provider: "anthropic", model: "opus" }] };
+    saveAgentConfig(cfg);
+    expect(readAgentConfig()).toEqual(cfg);
+    expect(resolveDuty("worker").candidates[0].argv().args).toContain("future-model");
+    expect(resolveDuty("worker", undefined, { risk: "high" }).candidates[0].argv().args).toContain("opus");
+  });
+
+  it("sets a catalog model without undoing changes made while loading, and refuses a new unknown ID offline", () => {
+    const probe = vi.spyOn(catalogs, "modelCatalog").mockImplementationOnce(() => {
+      const current = readAgentConfig();
+      current.duties.critic.mode = "off";
+      saveAgentConfig(current);
+      return { source: "cli", models: ["future-model"] };
+    }).mockReturnValue({ source: "fallback", models: ["starter-model"] });
+    try {
+      const select = model => run(["set", "critic", "--provider", "openai", "--model", model]);
+      select("future-model");
+      expect(resolveDuty("critic")).toMatchObject({ mode: "off", model: "future-model" });
+      select("future-model");
+      expect(() => select("not-offered")).toThrow("not available");
+      expect(resolveDuty("critic").model).toBe("future-model");
+    } finally { probe.mockRestore(); }
   });
 
   it("keeps `enabled` and `runsAsAgent` apart for a session critic", () => {

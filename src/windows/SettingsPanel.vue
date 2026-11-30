@@ -30,6 +30,7 @@ import EnrollmentPanel from "../external/EnrollmentPanel.vue";
 import WorkflowGraph from "../process/WorkflowGraph.vue";
 import WorkModeFlow from "./WorkModeFlow.vue";
 import agentProviderManifest from "../../scripts/cli/agents/agent-providers.json";
+import { validModelId, allowedModel, fallbackCatalog, type AgentModelCatalog } from "../../scripts/cli/agents/model-choice.mjs";
 import { dutyModeReader } from "../../scripts/cli/agents/duty-mode.mjs";
 import { loadSettingsStoreForWrite } from "../kernel/settingsStore";
 import type { QuietHoursSetting, RuntimeInsightsSetting, SpecsSetting } from "../kernel/settingsStore";
@@ -389,9 +390,25 @@ const storedAgentDuties = ref<Record<string, Record<string, unknown>>>({});
 const agentConfigMsg = ref("");
 const dutyModes = agentProviderManifest.modes as Record<AgentProfileForm["duty"], string[]>;
 const providerNames = Object.keys(agentProviderManifest.providers) as AgentProvider[];
-const providerModels = Object.fromEntries(
-  providerNames.map((provider) => [provider, [...agentProviderManifest.providers[provider].models]]),
-) as Record<AgentProvider, string[]>;
+function fallbackModels(provider: AgentProvider): AgentModelCatalog {
+  return fallbackCatalog(agentProviderManifest.providers[provider]);
+}
+const catalogs = ref<Record<AgentProvider, AgentModelCatalog>>({ openai: fallbackModels("openai"), anthropic: fallbackModels("anthropic") });
+const catalogBusy = ref({ openai: false, anthropic: false });
+async function loadModelCatalog(provider: AgentProvider) {
+  if (catalogBusy.value[provider]) return;
+  catalogBusy.value[provider] = true;
+  try {
+    const result = await invoke<AgentModelCatalog>("agent_model_catalog", { provider });
+    if (!["cli", "bundled", "fallback"].includes(result.source) || !Array.isArray(result.models)
+      || !result.models.length || !result.models.every(id => validModelId(provider, id))) throw new Error();
+    catalogs.value[provider] = result;
+  } catch {
+    catalogs.value[provider] = fallbackModels(provider);
+  } finally {
+    catalogBusy.value[provider] = false;
+  }
+}
 const providerAliases = Object.fromEntries(
   providerNames.map((provider) => [provider, (agentProviderManifest.providers[provider] as { aliases?: Record<string, string> }).aliases ?? {}]),
 ) as Record<AgentProvider, Record<string, string>>;
@@ -419,15 +436,15 @@ function cloneAgentProfile(profile: AgentProfileForm): AgentProfileForm {
   return { ...profile, candidates: profile.candidates.map((candidate) => ({ ...candidate })) };
 }
 
-function normalizeAgentCandidate(value: unknown): AgentCandidateForm | null {
+function normalizeAgentCandidate(value: unknown, legacy: boolean): AgentCandidateForm | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const provider = String(raw.provider ?? "").trim().toLowerCase();
   if (!providerNames.includes(provider as AgentProvider)) return null;
   const typedProvider = provider as AgentProvider;
   const sourceModel = String(raw.model ?? "").trim();
-  const model = providerAliases[typedProvider][sourceModel] ?? sourceModel;
-  if (!providerModels[typedProvider].includes(model)) return null;
+  const model = legacy ? providerAliases[typedProvider][sourceModel] ?? sourceModel : sourceModel;
+  if (!validModelId(typedProvider, model)) return null;
   return {
     ...raw,
     provider: typedProvider,
@@ -436,13 +453,14 @@ function normalizeAgentCandidate(value: unknown): AgentCandidateForm | null {
   };
 }
 
-function normalizeAgentProfile(value: Record<string, unknown> | undefined, fallback: AgentProfileForm): AgentProfileForm {
+function normalizeAgentProfile(value: Record<string, unknown> | undefined, fallback: AgentProfileForm, legacy = false): AgentProfileForm {
   if (!value) return cloneAgentProfile(fallback);
   const sourceCandidates = Array.isArray(value.candidates)
     ? value.candidates
     : [{ provider: value.provider, model: value.model, reasoning_effort: value.reasoning_effort }];
-  const candidates = sourceCandidates.map(normalizeAgentCandidate).filter((candidate): candidate is AgentCandidateForm => !!candidate);
+  const candidates = sourceCandidates.map(item => normalizeAgentCandidate(item, legacy)).filter((candidate): candidate is AgentCandidateForm => !!candidate);
   for (const starter of fallback.candidates) {
+    if (!legacy) break;
     if (candidates.length >= 2) break;
     if (!candidates.some((candidate) => candidate.provider === starter.provider && candidate.model === starter.model)) {
       candidates.push({ ...starter });
@@ -464,6 +482,8 @@ async function loadAgentProfiles() {
   try {
     const { load: loadStore } = await import("@tauri-apps/plugin-store");
     const store = await loadStore("agents.json");
+    await store.reload();
+    const version = await store.get<number>("version");
     const duties = await store.get<Record<string, Record<string, unknown>>>("duties");
     const legacy = await store.get<Record<string, Record<string, unknown>>>("profiles");
     const raw = duties ?? (legacy ? {
@@ -471,12 +491,13 @@ async function loadAgentProfiles() {
       worker: legacy.worker,
       review: legacy.review ?? legacy.reviewer,
     } : undefined);
-    storedAgentDuties.value = duties ?? {};
+    storedAgentDuties.value = { ...duties };
     const hooks = await store.get<Record<string, boolean>>("hooks");
     const storedCriticMode = await store.get<string>("criticMode");
     agentProfiles.value = starterAgents.map((fallback) => {
       const value = raw?.[fallback.duty];
-      const profile = normalizeAgentProfile(value, fallback);
+      const profile = normalizeAgentProfile(value, fallback, version !== 5);
+      storedAgentDuties.value[fallback.duty] = { ...value, candidates: profile.candidates.map(c => ({ ...c })) };
       profile.mode = dutyMode.resolveMode(fallback.duty, value, { hooks, criticMode: storedCriticMode });
       return profile;
     });
@@ -499,7 +520,8 @@ function dutyState(duty: AgentProfileForm["duty"]) {
 
 function changeAgentProvider(candidate: AgentCandidateForm, provider: AgentProvider) {
   candidate.provider = provider;
-  if (!providerModels[provider].includes(candidate.model)) candidate.model = providerModels[provider][0];
+  const models = catalogs.value[provider].models;
+  if (!models.includes(candidate.model)) candidate.model = models[0];
   if (provider !== "openai") candidate.reasoning_effort = "";
 }
 
@@ -507,15 +529,18 @@ async function saveAgentProfiles() {
   agentConfigMsg.value = "";
   const duties: Record<string, Record<string, unknown>> = { ...storedAgentDuties.value };
   for (const p of agentProfiles.value) {
-    const candidates = p.candidates.map((candidate) => {
+    const starter = starterAgents.find(s => s.duty === p.duty)!;
+    const original = normalizeAgentProfile(storedAgentDuties.value[p.duty], starter).candidates;
+    const candidates = p.candidates.map((candidate, index) => {
       const model = candidate.model.trim();
-      if (!providerModels[candidate.provider].includes(model)) return null;
+      if (!allowedModel(candidate.provider, model, catalogs.value[candidate.provider].models, original[index])
+        && !starter.candidates.some(s => s.provider === candidate.provider && s.model === model)) return null;
       const saved: Record<string, unknown> = { ...candidate, provider: candidate.provider, model };
       if (!candidate.reasoning_effort.trim()) delete saved.reasoning_effort;
       else saved.reasoning_effort = candidate.reasoning_effort.trim();
       return saved;
     });
-    if (candidates.length < 2 || candidates.some((candidate) => !candidate)) {
+    if (!candidates.length || candidates.some((candidate) => !candidate)) {
       agentConfigMsg.value = t("agentProfilesInvalid");
       return;
     }
@@ -727,6 +752,17 @@ const currentWorkMode = computed(() => deriveWorkMode({
   reviewMode: dutyState("review").mode,
 }));
 const taskDetailsOpen = ref(false);
+function refreshModelCatalogs() {
+  for (const provider of providerNames) void loadModelCatalog(provider);
+}
+function modelSourceLabel(provider: AgentProvider) {
+  const source = catalogs.value[provider].source;
+  return t(catalogBusy.value[provider] ? "agentModelsLoading" : source === "cli" ? "agentModelsCli"
+    : source === "bundled" ? "agentModelsBundled" : "agentModelsFallback");
+}
+watch(() => tab.value === "tasks" && (taskDetailsOpen.value || currentWorkMode.value === "custom"), visible => {
+  if (visible) refreshModelCatalogs();
+}, { immediate: true });
 const selectedWorkMode = ref<WorkMode | null>(null);
 const workModeNeedsHooks = computed(() => currentWorkMode.value !== "tracking" && !!ccHookStatus.value && !ccHookStatus.value.installed);
 
@@ -1816,8 +1852,10 @@ function handleSave() {
           <div style="flex: 1; min-width: 0">
             <div class="card-title">{{ t('agentProfilesTitle') }}</div>
             <div class="card-sub">{{ t('agentProfilesDesc') }}</div>
+            <div v-for="provider in providerNames" :key="provider" class="field-hint">{{ providerLabels[provider] }}: {{ modelSourceLabel(provider) }}</div>
           </div>
           <button type="button" class="suggest-btn" @click="installStarterAgents">{{ t('agentProfilesStarter') }}</button>
+          <button type="button" class="suggest-btn" :disabled="catalogBusy.openai || catalogBusy.anthropic" @click="refreshModelCatalogs">{{ t('agentModelsRefresh') }}</button>
         </div>
 
         <div v-for="p in agentProfiles" :key="p.duty" class="agent-profile">
@@ -1840,13 +1878,14 @@ function handleSave() {
               <label>
                 <span class="field-label">{{ t('agentProvider') }}</span>
                 <select :value="candidate.provider" class="field-input" @change="changeAgentProvider(candidate, ($event.target as HTMLSelectElement).value as AgentProvider)">
-                  <option v-for="provider in providerNames" :key="provider" :value="provider">{{ providerLabels[provider] }}</option>
+                  <option v-for="provider in providerNames" :key="provider" :value="provider" :disabled="catalogBusy[provider]">{{ providerLabels[provider] }}</option>
                 </select>
               </label>
               <label>
                 <span class="field-label">{{ t('agentModel') }}</span>
-                <select v-model="candidate.model" class="field-input">
-                  <option v-for="model in providerModels[candidate.provider]" :key="model" :value="model">{{ model }}</option>
+                <select v-model="candidate.model" class="field-input" :disabled="catalogBusy[candidate.provider]">
+                  <option v-if="!catalogs[candidate.provider].models.includes(candidate.model)" :value="candidate.model">{{ candidate.model }} · {{ t('agentModelsSaved') }}</option>
+                  <option v-for="model in catalogs[candidate.provider].models" :key="model" :value="model">{{ model }}</option>
                 </select>
               </label>
               <label>
