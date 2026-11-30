@@ -73,7 +73,7 @@ export function claudeCodeArgv(profile = {}, {
   if (dirs.length) args.push("--add-dir", ...dirs);
   if (allowedTools?.length) args.push("--allowedTools", ...allowedTools);
   const model = String(profile.model || "").trim();
-  if (model) args.push("--model", model);
+  if (model && model !== "default") args.push("--model", model);
   return { file, args };
 }
 

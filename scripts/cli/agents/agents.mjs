@@ -13,9 +13,11 @@ import path from "node:path";
 import { READ_ONLY_TOOLS, resolveSpawn } from "./providers.mjs";
 import { dutyModeReader } from "./duty-mode.mjs";
 import { appDataFile, writeJsonAtomic } from "../kernel/appdata.mjs";
-import { withDataDir } from "../kernel/board-lock.mjs";
+import { withDataDir, withBoardLock } from "../kernel/board-lock.mjs";
 import { createCandidate } from "../models/candidate.mjs";
-import { cleanCandidate, isValidV5, migrateAgentConfig } from "./migrate.mjs";
+import { storedCandidate, isValidV5, migrateAgentConfig } from "./migrate.mjs";
+import { modelCatalog } from "./model-catalog.mjs";
+import { allowedModel } from "./model-choice.mjs";
 
 export const AGENT_PROVIDER_MANIFEST = JSON.parse(
   readFileSync(new URL("./agent-providers.json", import.meta.url), "utf8"),
@@ -23,18 +25,6 @@ export const AGENT_PROVIDER_MANIFEST = JSON.parse(
 export const AGENT_CONFIG_VERSION = 5;
 export const PROVIDERS = Object.keys(AGENT_PROVIDER_MANIFEST.providers);
 export const DUTIES = ["critic", "architect", "worker", "review", "retro"];
-export const PROVIDER_MODELS = Object.fromEntries(
-  Object.entries(AGENT_PROVIDER_MANIFEST.providers).map(([provider, config]) => [
-    provider,
-    [...config.models],
-  ]),
-);
-export const PROVIDER_ALIASES = Object.fromEntries(
-  Object.entries(AGENT_PROVIDER_MANIFEST.providers).map(([provider, config]) => [
-    provider,
-    { ...config.aliases },
-  ]),
-);
 export const STARTER_DUTIES = structuredClone(AGENT_PROVIDER_MANIFEST.duties);
 // WHO performs a duty, one field per duty, values declared per duty in the
 // manifest. `off` — the step does not happen. `session` — the main session does
@@ -70,7 +60,7 @@ export const RISKS = ["high"];
 
 function cleanProfile(value, duty) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const candidate = cleanCandidate(value);
+  const candidate = storedCandidate(value);
   if (!candidate) return null;
   const out = { mode: cleanMode(duty, value.mode) || starterMode(duty), ...candidate };
   for (const key of ["role", "instructions"]) {
@@ -120,6 +110,32 @@ export function saveAgentConfig(config, appData) {
     writeJsonAtomic(file, migrateAgentConfig(config));
     return file;
   }, { appData });
+}
+
+export function selectAgentProvider(selection, file = agentsPath()) {
+  if (!["claude", "codex", "both"].includes(selection)) fail("expected selection: claude, codex or both");
+  mkdirSync(path.dirname(file), { recursive: true });
+  return withBoardLock(path.join(path.dirname(file), "todos.json"), () => {
+    const raw = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : emptyAgentConfig();
+    if (raw?.version === 5 && !isValidV5(raw)) fail("invalid agents.json; repair it before selecting a provider");
+    const config = migrateAgentConfig(raw);
+    if (selection !== "both") {
+      const provider = selection === "codex" ? "openai" : "anthropic";
+      for (const duty of DUTIES) {
+        const entry = config.duties[duty];
+        const candidates = entry.candidates.filter(candidate => candidate.provider === provider);
+        entry.candidates = candidates.length ? candidates : structuredClone(STARTER_DUTIES[duty].candidates.filter(candidate => candidate.provider === provider));
+        if (config.routes?.high?.[duty]) {
+          const route = config.routes.high[duty].filter(candidate => candidate.provider === provider);
+          config.routes.high[duty] = route.length ? route : structuredClone(entry.candidates);
+        }
+      }
+    }
+    if (raw?.version < 5 && !existsSync(path.join(path.dirname(file), "agents.v4.bak.json")))
+      writeJsonAtomic(path.join(path.dirname(file), "agents.v4.bak.json"), raw);
+    writeJsonAtomic(file, config);
+    return config;
+  });
 }
 
 // The lifecycle chooses the duty; tasks do not carry model assignments. A
@@ -275,11 +291,14 @@ function cmdSet(args) {
   const { positional, flags } = parseFlags(args);
   const name = String(positional[0] || "").trim().toLowerCase();
   if (!DUTIES.includes(name)) fail(`usage: cli agents set <${DUTIES.join("|")}> --provider anthropic|openai --model <id>`);
+  const catalogProvider = String(flags.provider || (flags.model && readAgentConfig().duties[name]?.candidates?.[0]?.provider) || "").trim().toLowerCase();
+  const catalog = catalogProvider ? modelCatalog(catalogProvider) : null;
   const cfg = readAgentConfig();
   const before = cfg.duties[name] || {};
   const first = before.candidates?.[0] || {};
   const candidate = {
     ...first,
+    mode: before.mode,
     ...(flags.mode ? { mode: flags.mode } : {}),
     ...(flags.provider ? { provider: flags.provider } : {}),
     ...(flags.model ? { model: flags.model } : {}),
@@ -290,7 +309,12 @@ function cmdSet(args) {
   if (flags.mode && !cleanMode(name, flags.mode))
     fail(`${name} takes mode ${dutyModes(name).join(" | ")}`);
   const profile = cleanProfile(candidate, name);
-  if (!profile) fail(`model does not belong to provider (anthropic: ${PROVIDER_MODELS.anthropic.join(", ")}; openai: ${PROVIDER_MODELS.openai.join(", ")})`);
+  if (!profile) fail("invalid provider or model id");
+  if (first.provider !== profile.provider || first.model !== profile.model) {
+    if (!catalog || catalogProvider !== profile.provider) fail("provider changed while loading models; retry");
+    if (!allowedModel(profile.provider, profile.model, catalog.models, first))
+      fail(`model not available for ${profile.provider} (${catalog.source}): ${catalog.models.join(", ")}`);
+  }
   cfg.duties[name] = {
     ...before,
     mode: profile.mode,
@@ -360,7 +384,9 @@ function usage() {
   process.stdout.write(
     "cli agents - lifecycle duty -> provider/model map\n\n" +
       "  init [--force]\n" +
+      "  select-provider <claude|codex|both> [--file <agents.json>]\n" +
       "  list [--json]\n" +
+      "  models <anthropic|openai> [--json]   list models from the installed CLI or fallback\n" +
       "  check [--json]   verify engine binaries and guards before a run\n" +
       `  set <${DUTIES.join("|")}> --provider anthropic|openai --model <id> [--mode <value>]\n` +
       "             [--role <name>] [--instructions <text>] [--reasoning <level>]\n" +
@@ -375,6 +401,15 @@ function usage() {
 export function run(args) {
   const [cmd, ...rest] = args;
   if (cmd === "init") return cmdInit(rest);
+  if (cmd === "select-provider") {
+    const { positional, flags } = parseFlags(rest);
+    selectAgentProvider(positional[0], flags.file || agentsPath());
+    return process.stdout.write("ok: provider selection applied\n");
+  }
+  if (cmd === "models") {
+    const catalog = modelCatalog(rest[0]);
+    return process.stdout.write((rest.includes("--json") ? JSON.stringify(catalog) : `${catalog.source}: ${catalog.models.join(", ")}`) + "\n");
+  }
   if (cmd === "set") return cmdSet(rest);
   if (cmd === "mode") return cmdMode(rest);
   if (cmd === "hook") return cmdHook(rest);

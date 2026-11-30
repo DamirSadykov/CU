@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { dutyModeReader } from "./duty-mode.mjs";
+import { validModelId } from "./model-choice.mjs";
 
 const manifest = JSON.parse(readFileSync(new URL("./agent-providers.json", import.meta.url), "utf8"));
 const mode = dutyModeReader(manifest);
@@ -15,10 +16,17 @@ function alias(provider, model) {
 }
 
 export function cleanCandidate(value) {
+  const clean = storedCandidate(value);
+  if (!clean) return null;
+  const model = alias(clean.provider, clean.model);
+  return manifest.providers[clean.provider].models.includes(model) ? { ...clean, model } : null;
+}
+
+export function storedCandidate(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const provider = String(value.provider || "").trim().toLowerCase();
-  const model = alias(provider, String(value.model || "").trim());
-  if (!manifest.providers?.[provider]?.models?.includes(model)) return null;
+  const model = value.model;
+  if (!validModelId(provider, model)) return null;
   const out = { ...value, provider, model };
   const effort = String(value.reasoning_effort || "").trim();
   if (effort) out.reasoning_effort = effort;
@@ -92,14 +100,14 @@ export function isValidV5(raw) {
   const dutiesValid = DUTIES.every((duty) => {
     const entry = raw.duties[duty];
     return entry && typeof entry === "object" && Array.isArray(entry.candidates)
-      && entry.candidates.length > 0 && entry.candidates.every((candidate) => !!cleanCandidate(candidate))
+      && entry.candidates.length > 0 && entry.candidates.every((candidate) => !!storedCandidate(candidate))
       && !!mode.cleanMode(duty, entry.mode);
   });
   if (!dutiesValid) return false;
   const high = raw.routes?.high;
   if (high !== undefined && (!high || typeof high !== "object" || Array.isArray(high))) return false;
   return !high || DUTIES.every((duty) => high[duty] === undefined || (
-    Array.isArray(high[duty]) && high[duty].length > 0 && high[duty].every((candidate) => !!cleanCandidate(candidate))
+    Array.isArray(high[duty]) && high[duty].length > 0 && high[duty].every((candidate) => !!storedCandidate(candidate))
   ));
 }
 

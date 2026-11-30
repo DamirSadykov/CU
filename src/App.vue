@@ -72,6 +72,8 @@ const ccAnalyticsEnabled = ref(false);
 const providerSelection = ref<ProviderSelection | null>(null);
 const savedProviderSelection = ref<ProviderSelection | null>(null);
 const providerDetectionReady = ref(false);
+const providerSelectionBusy = ref(false);
+const providerSelectionError = ref("");
 const providerOptions: ProviderSelection[] = ["claude", "codex", "both"];
 const dailyBudgetEnabled = ref(false);
 const dailyBudget = ref(0);
@@ -533,19 +535,27 @@ async function initializeProviderSelection() {
 }
 
 async function confirmProviderSelection() {
-    if (!providerSelection.value) return;
-    const includesCodex = providerSelection.value === "codex"
-        || providerSelection.value === "both";
-    // This button is the explicit opt-in for reading local coding-agent usage.
-    ccAnalyticsEnabled.value = includesCodex;
-    await saveSettings();
-    await invoke("set_cc_analytics_enabled", { enabled: includesCodex });
-    savedProviderSelection.value = providerSelection.value;
-    void loadCodexLimits();
-    const { emit } = await import("@tauri-apps/api/event");
-    await emit("settings-changed");
-    if (providerSelection.value !== "codex") {
-        await openSettings("providers");
+    if (!providerSelection.value || providerSelectionBusy.value) return;
+    providerSelectionBusy.value = true;
+    providerSelectionError.value = "";
+    const selection = providerSelection.value;
+    try {
+        await invoke("select_agent_provider", { selection });
+        const includesCodex = selection === "codex" || selection === "both";
+        ccAnalyticsEnabled.value = includesCodex;
+        await saveSettings();
+        await invoke("set_cc_analytics_enabled", { enabled: includesCodex });
+        savedProviderSelection.value = selection;
+        void loadCodexLimits();
+        const { emit } = await import("@tauri-apps/api/event");
+        await emit("settings-changed");
+        if (selection !== "codex") {
+            await openSettings("providers");
+        }
+    } catch (e) {
+        providerSelectionError.value = String(e);
+    } finally {
+        providerSelectionBusy.value = false;
     }
 }
 
@@ -1151,7 +1161,7 @@ onUnmounted(() => {
                             class="provider-option"
                             :class="{ selected: providerSelection === option }"
                         >
-                            <input v-model="providerSelection" type="radio" :value="option" />
+                            <input v-model="providerSelection" type="radio" :value="option" :disabled="providerSelectionBusy" />
                             <span>
                                 <b>{{ t(`provider${option[0].toUpperCase()}${option.slice(1)}`) }}</b>
                                 <small>{{ t(`provider${option[0].toUpperCase()}${option.slice(1)}Hint`) }}</small>
@@ -1172,10 +1182,12 @@ onUnmounted(() => {
                     </p>
                     <button
                         class="btn-primary"
+                        :disabled="providerSelectionBusy"
                         @click="confirmProviderSelection"
                     >
                         {{ providerSelection === "codex" ? t("continue") : t("configureClaudeAction") }}
                     </button>
+                    <p v-if="providerSelectionError" role="alert">{{ providerSelectionError }}</p>
                 </div>
             </div>
 

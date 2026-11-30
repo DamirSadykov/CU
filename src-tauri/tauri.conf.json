@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui-tauri/v2/src-tauri/tauri.conf.json",
   "productName": "CU",
-  "version": "0.13.6",
+  "version": "1.0.0",
   "identifier": "com.cu.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -95,6 +95,8 @@
       "../scripts/cli/kernel/settings-contract.json": "scripts/cli/kernel/settings-contract.json",
       "../scripts/cli/kernel/appdata.mjs": "scripts/cli/kernel/appdata.mjs",
       "../scripts/cli/agents/agents.mjs": "scripts/cli/agents/agents.mjs",
+      "../scripts/cli/agents/model-choice.mjs": "scripts/cli/agents/model-choice.mjs",
+      "../scripts/cli/agents/model-catalog.mjs": "scripts/cli/agents/model-catalog.mjs",
       "../scripts/cli/agents/migrate.mjs": "scripts/cli/agents/migrate.mjs",
       "../scripts/cli/agents/duty-mode.mjs": "scripts/cli/agents/duty-mode.mjs",
       "../scripts/cli/agents/providers.mjs": "scripts/cli/agents/providers.mjs",

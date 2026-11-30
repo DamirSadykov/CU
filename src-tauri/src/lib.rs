@@ -1500,6 +1500,27 @@ fn board_state(app: AppHandle) -> Result<BoardState, String> {
 }
 
 #[tauri::command]
+async fn select_agent_provider(app: AppHandle, selection: String) -> Result<(), String> {
+    let cli = cc_hook_script_path(&app)?;
+    let file = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("agents.json");
+    tokio::task::spawn_blocking(move || kernel::cli_node::select_agent_provider(&cli, &selection, &file))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn agent_model_catalog(app: AppHandle, provider: String) -> Result<serde_json::Value, String> {
+    let cli = cc_hook_script_path(&app)?;
+    tokio::task::spawn_blocking(move || kernel::cli_node::agent_models(&cli, &provider))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn close_change(app: AppHandle, change: String) -> Result<String, String> {
     let cli = cc_hook_script_path(&app)?;
     let change = change.trim().to_string();
@@ -4061,6 +4082,8 @@ pub fn run() {
             get_task_detail,
             board_state,
             close_change,
+            agent_model_catalog,
+            select_agent_provider,
             set_change_proposal,
             get_corrections_metrics,
             refresh_corrections_metrics,
