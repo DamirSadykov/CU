@@ -308,6 +308,11 @@ fn cache_savings_for(
     for (model, cr, cc) in rows {
         if let Some((pin, _pout)) = crate::analytics::cc::price_per_mtok(&model) {
             savings += (cr as f64 * pin * 0.9 - cc as f64 * pin * 0.25) / 1_000_000.0;
+        } else if let Some((pin, pcached, _pout)) = crate::analytics::gemini::price_per_mtok(&model)
+        {
+            savings += (cr as f64 * (pin - pcached)) / 1_000_000.0;
+        } else if let Some((pin, pcached, _pout)) = crate::analytics::glm::price_per_mtok(&model) {
+            savings += (cr as f64 * (pin - pcached)) / 1_000_000.0;
         }
     }
     Ok(savings)

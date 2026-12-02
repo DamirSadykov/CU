@@ -1243,6 +1243,8 @@ async fn ingest_cc_usage(
     }
     let claude = claude_dir();
     let codex = codex::codex_dir();
+    let gemini = analytics::gemini::gemini_dir();
+    let zcode = analytics::glm::zcode_dir();
     let db = stats.inner().clone();
     // Disk-heavy walk/parse — keep it off the async runtime threads.
     tauri::async_runtime::spawn_blocking(move || {
@@ -1252,6 +1254,12 @@ async fn ingest_cc_usage(
         }
         if let Some(base) = codex {
             inserted += codex::ingest(&base, &db)?;
+        }
+        if let Some(base) = gemini {
+            inserted += analytics::gemini::ingest(&base, &db)?;
+        }
+        if let Some(base) = zcode {
+            inserted += analytics::glm::ingest(&base, &db)?;
         }
         Ok(inserted)
     })

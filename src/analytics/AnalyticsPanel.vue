@@ -136,6 +136,19 @@ function modelLabel(m: string): string {
   if (codex) return `Codex ${codex[1]}`;
   const gpt = lower.match(/gpt-(\d+(?:\.\d+)?)/);
   if (gpt) return `GPT ${gpt[1]}`;
+  const glm = lower.match(/glm-(\d+(?:\.\d+)?)(?:-(flashx|flash|air))?/);
+  if (glm) {
+    const suffix = glm[2] ? ` ${glm[2][0].toUpperCase()}${glm[2].slice(1)}` : "";
+    return `GLM ${glm[1]}${suffix}`;
+  }
+  const gemini = lower.match(/gemini-(\d+(?:\.\d+)?)-(carbon|argon|neon|hydrogen|pro|flash-lite|flash)/);
+  if (gemini) {
+    const tier = gemini[2]
+      .split("-")
+      .map((s) => s[0].toUpperCase() + s.slice(1))
+      .join(" ");
+    return `Gemini ${gemini[1]} ${tier}`;
+  }
   const fam = lower.includes("fable")
     ? "Fable"
     : lower.includes("opus")
@@ -166,6 +179,8 @@ const FAMILY_HSL: Record<string, [number, number, number]> = {
   Luna: [187, 85, 48], // cyan
   Codex: [160, 84, 39], // OpenAI green
   GPT: [160, 84, 39],
+  Gemini: [168, 66, 46], // Google Gemini teal
+  GLM: [238, 68, 64], // Z.ai / Zhipu indigo
 };
 const FALLBACK_HSL: [number, number, number] = [220, 8, 62];
 

@@ -39,23 +39,40 @@ pub struct ParsedFile {
 pub fn price_per_mtok(model: &str) -> Option<(f64, f64)> {
     let m = model.to_ascii_lowercase();
     if m.contains("fable") {
-        Some((10.0, 50.0))
+        if m.contains("5-2") || m.contains("5.2") {
+            Some((8.0, 40.0))
+        } else {
+            Some((10.0, 50.0))
+        }
     } else if m.contains("opus") {
-        Some((5.0, 25.0))
+        if m.contains("opus-5") {
+            Some((4.0, 20.0))
+        } else {
+            Some((5.0, 25.0))
+        }
     } else if m.contains("sonnet") {
-        Some((3.0, 15.0))
+        if m.contains("sonnet-5") {
+            Some((2.0, 10.0))
+        } else {
+            Some((3.0, 15.0))
+        }
     } else if m.contains("haiku") {
-        Some((1.0, 5.0))
+        if m.contains("haiku-5") {
+            Some((0.1, 0.5))
+        } else {
+            Some((1.0, 5.0))
+        }
     } else {
         None
     }
 }
 
 /// USD cost for one message's token usage. Unknown models cost 0 (tokens still counted).
+/// Delegates non-Anthropic GLM models (e.g. Claude Code / zcode routed to Z.AI) to `glm::cost_for`.
 pub fn cost_for(model: &str, input: i64, output: i64, cache_create: i64, cache_read: i64) -> f64 {
     let (pin, pout) = match price_per_mtok(model) {
         Some(p) => p,
-        None => return 0.0,
+        None => return crate::analytics::glm::cost_for(model, input, output, cache_create, cache_read),
     };
     let input = input as f64;
     let output = output as f64;
@@ -610,6 +627,10 @@ mod tests {
     #[test]
     fn pricing_by_family() {
         // 1M input + 1M output, no cache.
+        assert!((cost_for("claude-fable-5-2", 1_000_000, 1_000_000, 0, 0) - 48.0).abs() < 1e-6);
+        assert!((cost_for("claude-opus-5-5", 1_000_000, 1_000_000, 0, 0) - 24.0).abs() < 1e-6);
+        assert!((cost_for("claude-sonnet-5-5", 1_000_000, 1_000_000, 0, 0) - 12.0).abs() < 1e-6);
+        assert!((cost_for("claude-haiku-5-5", 1_000_000, 1_000_000, 0, 0) - 0.6).abs() < 1e-6);
         assert!((cost_for("claude-fable-5", 1_000_000, 1_000_000, 0, 0) - 60.0).abs() < 1e-6);
         assert!((cost_for("claude-opus-4-7", 1_000_000, 1_000_000, 0, 0) - 30.0).abs() < 1e-6);
         assert!((cost_for("claude-sonnet-4-5", 1_000_000, 1_000_000, 0, 0) - 18.0).abs() < 1e-6);

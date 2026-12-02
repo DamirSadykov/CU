@@ -5,6 +5,8 @@ pub mod codex_account;
 pub mod codex_work_tree;
 pub mod corrections;
 pub mod domain;
+pub mod gemini;
+pub mod glm;
 pub mod memory;
 pub mod project_groups;
 pub mod restart_point;
