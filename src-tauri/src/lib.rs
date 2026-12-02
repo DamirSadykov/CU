@@ -1291,9 +1291,12 @@ async fn get_forecast(
 async fn get_analytics(
     from: String,
     to: String,
+    providers: Option<Vec<String>>,
     stats: tauri::State<'_, Arc<StatsDb>>,
 ) -> Result<stats::Analytics, String> {
-    stats.analytics(&from, &to).map_err(|e| e.to_string())
+    stats
+        .analytics_filtered(&from, &to, providers.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 /// Extended analytics for the standalone dashboard. `project` filters by
@@ -1334,10 +1337,17 @@ async fn get_analytics_compare(
     cur_to: String,
     prev_from: String,
     prev_to: String,
+    providers: Option<Vec<String>>,
     stats: tauri::State<'_, Arc<StatsDb>>,
 ) -> Result<stats::PeriodCompare, String> {
     stats
-        .analytics_compare(&cur_from, &cur_to, &prev_from, &prev_to)
+        .analytics_compare_filtered(
+            &cur_from,
+            &cur_to,
+            &prev_from,
+            &prev_to,
+            providers.as_deref(),
+        )
         .map_err(|e| e.to_string())
 }
 
