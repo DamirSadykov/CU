@@ -9,11 +9,15 @@ describe("modelFamily", () => {
     expect(modelFamily("claude-opus-4-7")).toBe("anthropic-opus");
     expect(modelFamily("sonnet")).toBe("anthropic-sonnet");
     expect(modelFamily("haiku")).toBe("anthropic-haiku");
+    expect(modelFamily("gemini-4-neon-low")).toBe("google-gemini");
+    expect(modelFamily("glm-5.4")).toBe("zhipu-glm");
   });
 
   it("uses the provider when a custom model name has no recognizable family", () => {
     expect(modelFamily("custom", "openai")).toBe("openai");
     expect(modelFamily("custom", "anthropic")).toBe("anthropic");
+    expect(modelFamily("custom", "gemini")).toBe("google-gemini");
+    expect(modelFamily("custom", "glm")).toBe("zhipu-glm");
     expect(modelFamily("custom")).toBe("unknown");
   });
 });

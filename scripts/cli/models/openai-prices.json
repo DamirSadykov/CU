@@ -1,6 +1,34 @@
 [
   {
     "match": "contains",
+    "models": ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
+    "input": 2.0,
+    "cached_input": 0.1,
+    "output": 10.0
+  },
+  {
+    "match": "contains",
+    "models": ["gpt-6.1-terra", "gpt-6-terra"],
+    "input": 1.0,
+    "cached_input": 0.05,
+    "output": 5.0
+  },
+  {
+    "match": "contains",
+    "models": ["gpt-6-luna", "gpt-6.1-luna"],
+    "input": 0.1,
+    "cached_input": 0.01,
+    "output": 0.5
+  },
+  {
+    "match": "contains",
+    "models": ["gpt-6.2", "gpt-6.1", "gpt-6"],
+    "input": 2.0,
+    "cached_input": 0.1,
+    "output": 10.0
+  },
+  {
+    "match": "contains",
     "models": ["gpt-5.6-terra"],
     "input": 2.0,
     "cached_input": 0.2,

@@ -2456,6 +2456,8 @@ function handleSave() {
 .model-anthropic-sonnet { color: var(--ok); }
 .model-anthropic-haiku { color: var(--next); }
 .model-anthropic { color: var(--ag-claude); }
+.model-google-gemini { color: var(--ag-gemini); }
+.model-zhipu-glm { color: var(--ag-codex); }
 .agent-candidate-label {
   grid-column: 1 / -1;
   align-self: end;

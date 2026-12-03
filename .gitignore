@@ -28,3 +28,4 @@ target-test/
 /.codex-cargo-target/
 
 docs/design/
+tools/mutscope/node_modules.off/

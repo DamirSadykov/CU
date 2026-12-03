@@ -209,12 +209,73 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE cc_files ADD COLUMN byte_offset INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE cc_files ADD COLUMN parse_context TEXT;
      DELETE FROM cc_files;",
+    // v17 — recompute cc_usage.cost in Rust using the updated 2026 rate cards
+    // (OpenAI GPT-6.*, Anthropic Claude 5.*, GLM 5.4/4.7, Gemini 4/3/2.5).
+    "SELECT 1;",
+    // v18 — recompute again for gpt-6.*-astra / suffixed GPT-6 models.
+    "SELECT 1;",
 ];
+
+const RECOMPUTE_COSTS_MIGRATION_VERSIONS: [usize; 2] = [17, 18];
+
+fn recompute_cost_for_row(model: &str, input: i64, output: i64, cc: i64, cr: i64) -> Option<f64> {
+    if crate::analytics::codex::price_per_mtok(model).is_some() {
+        Some(crate::analytics::codex::cost_for(model, input, output, cc, cr))
+    } else if crate::analytics::glm::price_per_mtok(model).is_some() {
+        Some(crate::analytics::glm::cost_for(model, input, output, cc, cr))
+    } else if crate::analytics::gemini::price_per_mtok(model).is_some() {
+        Some(crate::analytics::gemini::cost_for(model, input, output, cr))
+    } else if crate::analytics::cc::price_per_mtok(model).is_some() {
+        Some(crate::analytics::cc::cost_for(model, input, output, cc, cr))
+    } else {
+        None
+    }
+}
+
+fn recompute_all_costs(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let rows: Vec<(String, String, i64, i64, i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, model, input, output, cache_create, cache_read FROM cc_usage",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = (|| -> Result<(), rusqlite::Error> {
+        let mut update = conn.prepare("UPDATE cc_usage SET cost = ?1 WHERE message_id = ?2")?;
+        for (id, model, input, output, cc, cr) in rows {
+            if let Some(cost) = recompute_cost_for_row(&model, input, output, cc, cr) {
+                update.execute(params![cost, id])?;
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
 
 fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         conn.execute_batch(sql)?;
+        if RECOMPUTE_COSTS_MIGRATION_VERSIONS.contains(&(i + 1)) {
+            recompute_all_costs(conn)?;
+        }
         // user_version doesn't accept bound params — interpolate the trusted index.
         conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
     }
@@ -784,17 +845,17 @@ mod tests {
         assert_eq!(db.cc_file_state("a.jsonl").unwrap().unwrap().size, 456);
     }
 
-    // --- migrations: v8–v16 ---
+    // --- migrations: v8–v18 ---
 
     #[test]
-    fn migration_count_advances_to_sixteen() {
+    fn migration_count_advances_to_eighteen() {
         let db = mem_db();
         let conn = db.conn.lock().unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, MIGRATIONS.len() as i64);
-        assert_eq!(MIGRATIONS.len(), 16);
+        assert_eq!(MIGRATIONS.len(), 18);
     }
 
     #[test]

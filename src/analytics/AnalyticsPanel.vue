@@ -41,6 +41,14 @@ interface DailyPoint {
   total_tokens: number;
   cost: number;
 }
+type ProviderId = "anthropic" | "openai" | "gemini" | "glm";
+type ChartProviderId = ProviderId | "other";
+interface DailyProviderPoint {
+  date: string;
+  provider: string;
+  total_tokens: number;
+  cost: number;
+}
 interface ModelUsage {
   model: string;
   total_tokens: number;
@@ -83,6 +91,7 @@ interface Totals {
 }
 interface Analytics {
   daily: DailyPoint[];
+  daily_by_provider: DailyProviderPoint[];
   by_model: ModelUsage[];
   by_project: ProjectUsage[];
   anomalies: SessionUsage[];
@@ -102,6 +111,33 @@ const loading = ref(false);
 const error = ref("");
 const data = ref<Analytics | null>(null);
 const compare = ref<PeriodCompare | null>(null);
+const selectedProviders = ref<Set<ProviderId>>(new Set());
+
+const PROVIDERS: { id: ProviderId; label: string; color: string }[] = [
+  { id: "anthropic", label: "analyticsProviderClaude", color: "#d97757" },
+  { id: "openai", label: "analyticsProviderOpenAI", color: "#10a37f" },
+  { id: "gemini", label: "analyticsProviderGemini", color: "#4285f4" },
+  { id: "glm", label: "analyticsProviderGlm", color: "#7c6ee6" },
+];
+const CHART_PROVIDERS: { id: ChartProviderId; label: string; color: string }[] = [
+  ...PROVIDERS,
+  { id: "other", label: "analyticsProviderOther", color: "#8f96a3" },
+];
+
+function toggleProvider(id: ProviderId) {
+  const next = new Set(selectedProviders.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  selectedProviders.value = next.size === PROVIDERS.length ? new Set() : next;
+}
+
+function selectAllProviders() {
+  selectedProviders.value = new Set();
+}
+
+function providerArgs(): ProviderId[] | null {
+  return selectedProviders.value.size ? [...selectedProviders.value] : null;
+}
 
 const dailyCanvas = ref<HTMLCanvasElement | null>(null);
 const modelCanvas = ref<HTMLCanvasElement | null>(null);
@@ -136,6 +172,19 @@ function modelLabel(m: string): string {
   if (codex) return `Codex ${codex[1]}`;
   const gpt = lower.match(/gpt-(\d+(?:\.\d+)?)/);
   if (gpt) return `GPT ${gpt[1]}`;
+  const glm = lower.match(/glm-(\d+(?:\.\d+)?)(?:-(flashx|flash|air))?/);
+  if (glm) {
+    const suffix = glm[2] ? ` ${glm[2][0].toUpperCase()}${glm[2].slice(1)}` : "";
+    return `GLM ${glm[1]}${suffix}`;
+  }
+  const gemini = lower.match(/gemini-(\d+(?:\.\d+)?)-(carbon|argon|neon|hydrogen|pro|flash-lite|flash)/);
+  if (gemini) {
+    const tier = gemini[2]
+      .split("-")
+      .map((s) => s[0].toUpperCase() + s.slice(1))
+      .join(" ");
+    return `Gemini ${gemini[1]} ${tier}`;
+  }
   const fam = lower.includes("fable")
     ? "Fable"
     : lower.includes("opus")
@@ -166,6 +215,8 @@ const FAMILY_HSL: Record<string, [number, number, number]> = {
   Luna: [187, 85, 48], // cyan
   Codex: [160, 84, 39], // OpenAI green
   GPT: [160, 84, 39],
+  Gemini: [168, 66, 46], // Google Gemini teal
+  GLM: [238, 68, 64], // Z.ai / Zhipu indigo
 };
 const FALLBACK_HSL: [number, number, number] = [220, 8, 62];
 
@@ -226,6 +277,7 @@ const tokenBreakdown = computed(() => {
 // to see the rest at a usable scale).
 const hiddenTokens = ref<Set<TokenKey>>(new Set());
 function toggleToken(k: TokenKey) {
+  if (effectiveChartMode.value !== "tokens") return;
   const next = new Set(hiddenTokens.value);
   if (next.has(k)) next.delete(k);
   else next.add(k);
@@ -237,13 +289,34 @@ function toggleToken(k: TokenKey) {
 type Gran = "day" | "week";
 const granularity = ref<Gran>("day");
 
+// Chart display mode: grouped bars by provider, stacked bars by provider, or stacked by token type.
+type ChartMode = "grouped" | "stacked" | "tokens";
+const chartMode = ref<ChartMode>("grouped");
+const effectiveChartMode = computed<ChartMode>(() =>
+  metric.value === "cost" && chartMode.value === "tokens" ? "grouped" : chartMode.value,
+);
+
 interface ChartPoint {
+  label: string;
+  values: Record<ChartProviderId, { tokens: number; cost: number }>;
+}
+
+interface TokenChartPoint {
   label: string;
   input: number;
   output: number;
   cache_create: number;
   cache_read: number;
-  cost: number;
+}
+
+function emptyProviderValues(): ChartPoint["values"] {
+  return Object.fromEntries(
+    CHART_PROVIDERS.map((provider) => [provider.id, { tokens: 0, cost: 0 }]),
+  ) as ChartPoint["values"];
+}
+
+function chartProvider(provider: string): ChartProviderId {
+  return PROVIDERS.some((item) => item.id === provider) ? provider as ProviderId : "other";
 }
 
 function mondayOf(dateStr: string): string {
@@ -257,32 +330,40 @@ function mondayOf(dateStr: string): string {
 
 // Daily points, optionally rolled up into weekly buckets for the chart.
 const chartPoints = computed<ChartPoint[]>(() => {
-  const daily = data.value?.daily ?? [];
-  if (granularity.value === "day") {
-    return daily.map((p) => ({
-      label: fmtDay(p.date, locale.value),
-      input: p.input,
-      output: p.output,
-      cache_create: p.cache_create,
-      cache_read: p.cache_read,
-      cost: p.cost,
-    }));
-  }
-  const weeks = new Map<string, ChartPoint>();
+  const daily = data.value?.daily_by_provider ?? [];
+  const buckets = new Map<string, ChartPoint>();
+  const bucketKey = (date: string) => granularity.value === "day" ? date : mondayOf(date);
   for (const p of daily) {
-    const wk = mondayOf(p.date);
-    let a = weeks.get(wk);
+    const key = bucketKey(p.date);
+    let a = buckets.get(key);
     if (!a) {
-      a = { label: fmtDay(wk, locale.value), input: 0, output: 0, cache_create: 0, cache_read: 0, cost: 0 };
-      weeks.set(wk, a);
+      a = { label: fmtDay(key, locale.value), values: emptyProviderValues() };
+      buckets.set(key, a);
+    }
+    const value = a.values[chartProvider(p.provider)];
+    value.tokens += p.total_tokens;
+    value.cost += p.cost;
+  }
+  return [...buckets.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([, value]) => value);
+});
+
+const tokenChartPoints = computed<TokenChartPoint[]>(() => {
+  const daily = data.value?.daily ?? [];
+  const buckets = new Map<string, TokenChartPoint>();
+  const bucketKey = (date: string) => granularity.value === "day" ? date : mondayOf(date);
+  for (const p of daily) {
+    const key = bucketKey(p.date);
+    let a = buckets.get(key);
+    if (!a) {
+      a = { label: fmtDay(key, locale.value), input: 0, output: 0, cache_create: 0, cache_read: 0 };
+      buckets.set(key, a);
     }
     a.input += p.input;
     a.output += p.output;
     a.cache_create += p.cache_create;
     a.cache_read += p.cache_read;
-    a.cost += p.cost;
   }
-  return [...weeks.entries()].sort((x, y) => (x[0] < y[0] ? -1 : 1)).map(([, v]) => v);
+  return [...buckets.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([, value]) => value);
 });
 
 // --- weekday/heatmap helpers ---
@@ -374,56 +455,50 @@ async function openDetails() {
   }
 }
 
-async function load() {
-  loading.value = true;
+let loadSequence = 0;
+
+async function queryAnalytics(showLoading: boolean) {
+  const sequence = ++loadSequence;
+  if (showLoading) loading.value = true;
   error.value = "";
+  const days = rangeDays.value;
+  const providers = providerArgs();
+  const from = isoDaysAgo(days);
+  const to = new Date().toISOString();
   try {
-    // Kick off ingest in the background — don't block the first render on it.
-    // After a schema migration that wipes cc_files (e.g. v4/v5/v6), the first
-    // ingest re-parses every transcript and can take 10–30s; awaiting it here
-    // would keep the flyout window focused and stop it from auto-hiding to
-    // the tray. When ingest finishes, refresh the panel quietly.
-    invoke("ingest_cc_usage")
-      .then((n) => {
-        if (typeof n === "number" && n > 0) void reload();
-      })
-      .catch(() => {});
-    const from = isoDaysAgo(rangeDays.value);
-    const to = new Date().toISOString();
-    data.value = await invoke<Analytics>("get_analytics", { from, to });
-    // Compare the selected window against the immediately preceding one of equal
-    // length (7d→prior 7d, 30d→prior 30d), not a fixed week.
-    compare.value = await invoke<PeriodCompare>("get_analytics_compare", {
-      curFrom: from,
-      curTo: to,
-      prevFrom: isoDaysAgo(rangeDays.value * 2),
-      prevTo: from,
-    });
+    const [nextData, nextCompare] = await Promise.all([
+      invoke<Analytics>("get_analytics", { from, to, providers }),
+      invoke<PeriodCompare>("get_analytics_compare", {
+        curFrom: from,
+        curTo: to,
+        prevFrom: isoDaysAgo(days * 2),
+        prevTo: from,
+        providers,
+      }),
+    ]);
+    if (sequence !== loadSequence) return;
+    data.value = nextData;
+    compare.value = nextCompare;
     await nextTick();
-    renderCharts();
+    if (sequence === loadSequence) renderCharts();
   } catch (e) {
-    error.value = String(e);
+    if (sequence === loadSequence && showLoading) error.value = String(e);
   } finally {
-    loading.value = false;
+    if (sequence === loadSequence) loading.value = false;
   }
 }
 
+async function load() {
+  invoke("ingest_cc_usage")
+    .then((n) => {
+      if (typeof n === "number" && n > 0) void reload();
+    })
+    .catch(() => {});
+  await queryAnalytics(true);
+}
+
 async function reload() {
-  // Light refresh after a background ingest completed — re-query analytics
-  // without re-triggering ingest or showing a loading spinner.
-  try {
-    const from = isoDaysAgo(rangeDays.value);
-    const to = new Date().toISOString();
-    data.value = await invoke<Analytics>("get_analytics", { from, to });
-    compare.value = await invoke<PeriodCompare>("get_analytics_compare", {
-      curFrom: from,
-      curTo: to,
-      prevFrom: isoDaysAgo(rangeDays.value * 2),
-      prevTo: from,
-    });
-    await nextTick();
-    renderCharts();
-  } catch {}
+  await queryAnalytics(false);
 }
 
 function renderCharts() {
@@ -432,28 +507,46 @@ function renderCharts() {
   const gridColor = themeColor("var(--line)");
   const tickColor = themeColor("var(--paper-3)");
 
-  // Time chart: single cost bar, or stacked token-type bars (per day or week).
   if (dailyCanvas.value) {
     dailyChart?.destroy();
-    const pts = chartPoints.value;
-    const labels = pts.map((p) => p.label);
     const isCost = metric.value === "cost";
-    const datasets = isCost
-      ? [
-          {
-            data: pts.map((p) => p.cost),
-            backgroundColor: themeColor("var(--hemp)"),
-            borderRadius: 3,
-            maxBarThickness: 26,
-          },
-        ]
-      : TOKEN_TYPES.filter((tt) => !hiddenTokens.value.has(tt.key)).map((tt) => ({
-          label: t(TOKEN_LABEL[tt.key]),
-          data: pts.map((p) => p[tt.key]),
-          backgroundColor: themeColor(tt.color),
-          stack: "tok",
-          maxBarThickness: 26,
-        }));
+    const mode = effectiveChartMode.value;
+    const isTokenMode = mode === "tokens" && !isCost;
+    const isStacked = mode === "stacked" || isTokenMode;
+
+    let labels: string[];
+    let datasets: {
+      label: string;
+      data: number[];
+      backgroundColor: string;
+      stack?: string;
+      maxBarThickness: number;
+      borderRadius?: number;
+    }[];
+
+    if (isTokenMode) {
+      const pts = tokenChartPoints.value;
+      labels = pts.map((p) => p.label);
+      datasets = TOKEN_TYPES.filter((tt) => !hiddenTokens.value.has(tt.key)).map((tt) => ({
+        label: t(TOKEN_LABEL[tt.key]),
+        data: pts.map((p) => p[tt.key]),
+        backgroundColor: themeColor(tt.color),
+        stack: "tokens",
+        maxBarThickness: 26,
+      }));
+    } else {
+      const pts = chartPoints.value;
+      labels = pts.map((p) => p.label);
+      datasets = CHART_PROVIDERS.filter((provider) =>
+        d.daily_by_provider.some((point) => chartProvider(point.provider) === provider.id),
+      ).map((provider) => ({
+        label: t(provider.label),
+        data: pts.map((p) => isCost ? p.values[provider.id].cost : p.values[provider.id].tokens),
+        backgroundColor: provider.color,
+        ...(isStacked ? { stack: "provider" } : { borderRadius: 3 }),
+        maxBarThickness: isStacked ? 26 : 18,
+      }));
+    }
 
     dailyChart = new Chart(dailyCanvas.value, {
       type: "bar",
@@ -461,25 +554,28 @@ function renderCharts() {
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
         plugins: {
           legend: { display: false },
           tooltip: { ...chartTooltip(),
+            filter: (ctx) => (ctx.parsed.y ?? 0) !== 0,
             callbacks: {
-              label: (ctx) =>
-                isCost
-                  ? fmtCost(ctx.parsed.y ?? 0)
-                  : `${ctx.dataset.label}: ${fmtTokens(ctx.parsed.y ?? 0)}`,
+              label: (ctx) => `${ctx.dataset.label}: ${isCost ? fmtCost(ctx.parsed.y ?? 0) : fmtTokens(ctx.parsed.y ?? 0) + " tok"}`,
+              footer: (items) => {
+                const total = items.reduce((sum, item) => sum + (item.parsed.y ?? 0), 0);
+                return `${t("analyticsTotal")}: ${isCost ? fmtCost(total) : fmtTokens(total) + " tok"}`;
+              },
             },
           },
         },
         scales: {
           x: {
-            stacked: !isCost,
+            stacked: isStacked,
             grid: { display: false },
             ticks: { color: tickColor, font: { size: 11, family: "IBM Plex Mono", weight: 600 } },
           },
           y: {
-            stacked: !isCost,
+            stacked: isStacked,
             grid: { color: gridColor },
             ticks: {
               color: tickColor,
@@ -529,7 +625,7 @@ function renderCharts() {
   }
 }
 
-watch([metric, rangeDays], () => {
+watch([metric, rangeDays, selectedProviders], () => {
   if (props.active) load();
 });
 watch(
@@ -538,7 +634,7 @@ watch(
     if (a) load();
   },
 );
-watch(granularity, () => {
+watch([granularity, chartMode], () => {
   if (props.active) renderCharts();
 });
 watch(locale, () => {
@@ -583,6 +679,30 @@ onUnmounted(() => {
           <path d="M7 17 17 7" />
           <path d="M7 7h10v10" />
         </svg>
+      </button>
+    </div>
+
+    <div class="provider-filters" :aria-label="t('analyticsProviderFilter')">
+      <button
+        type="button"
+        class="provider-chip"
+        :class="{ on: selectedProviders.size === 0 }"
+        :aria-pressed="selectedProviders.size === 0"
+        @click="selectAllProviders"
+      >
+        {{ t('analyticsProviderAll') }}
+      </button>
+      <button
+        v-for="provider in PROVIDERS"
+        :key="provider.id"
+        type="button"
+        class="provider-chip"
+        :class="{ on: selectedProviders.has(provider.id) }"
+        :aria-pressed="selectedProviders.has(provider.id)"
+        @click="toggleProvider(provider.id)"
+      >
+        <span class="provider-dot" :style="{ background: provider.color }"></span>
+        {{ t(provider.label) }}
       </button>
     </div>
 
@@ -635,19 +755,24 @@ onUnmounted(() => {
       <div class="block">
         <div class="block-head">
           <div class="block-title">{{ t('analyticsUsage') }}</div>
-          <div class="seg seg-sm">
-            <button :class="{ on: granularity === 'day' }" @click="granularity = 'day'">{{ t('granDay') }}</button>
-            <button :class="{ on: granularity === 'week' }" @click="granularity = 'week'">{{ t('granWeek') }}</button>
+          <div class="block-head-actions">
+            <div class="seg seg-sm">
+              <button :class="{ on: effectiveChartMode === 'grouped' }" @click="chartMode = 'grouped'">{{ t('chartGrouped') }}</button>
+              <button :class="{ on: effectiveChartMode === 'stacked' }" @click="chartMode = 'stacked'">{{ t('chartStacked') }}</button>
+              <button v-if="metric === 'tokens'" :class="{ on: effectiveChartMode === 'tokens' }" @click="chartMode = 'tokens'">{{ t('chartModeTokens') }}</button>
+            </div>
+            <div class="seg seg-sm">
+              <button :class="{ on: granularity === 'day' }" @click="granularity = 'day'">{{ t('granDay') }}</button>
+              <button :class="{ on: granularity === 'week' }" @click="granularity = 'week'">{{ t('granWeek') }}</button>
+            </div>
           </div>
         </div>
         <div class="chart-wrap"><canvas ref="dailyCanvas"></canvas></div>
       </div>
 
-      <!-- Token breakdown (tokens mode) — chips toggle their layer in the chart -->
       <div class="block" v-if="metric === 'tokens'">
         <div class="block-head">
           <div class="block-title">{{ t('tokBreakdown') }}</div>
-          <div class="tok-hint">{{ t('tokToggleHint') }}</div>
         </div>
         <div class="tok-filters">
           <button
@@ -655,28 +780,19 @@ onUnmounted(() => {
             :key="b.key"
             type="button"
             class="tok-chip"
-            :class="{ off: hiddenTokens.has(b.key) }"
-            :aria-pressed="!hiddenTokens.has(b.key)"
+            :class="{
+              clickable: effectiveChartMode === 'tokens',
+              off: effectiveChartMode === 'tokens' && hiddenTokens.has(b.key),
+            }"
             @click="toggleToken(b.key)"
           >
             <span
               class="tok-check"
               :style="{
-                background: hiddenTokens.has(b.key) ? 'transparent' : b.color,
+                background: effectiveChartMode === 'tokens' && hiddenTokens.has(b.key) ? 'transparent' : b.color,
                 borderColor: b.color,
               }"
-            >
-              <svg v-if="!hiddenTokens.has(b.key)" viewBox="0 0 12 12" width="11" height="11">
-                <path
-                  d="M2 6.2l2.6 2.6L10 3.3"
-                  fill="none"
-                  stroke="var(--on-next)"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </span>
+            ></span>
             <span class="tok-name">{{ t(TOKEN_LABEL[b.key]) }}</span>
             <span class="tok-val">{{ fmtTokens(b.value) }}</span>
           </button>
@@ -762,6 +878,34 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.provider-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.provider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--segoe);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+.provider-chip.on {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.provider-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 .more-btn {
   display: inline-flex;
@@ -859,6 +1003,21 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.block-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tok-chip.clickable {
+  cursor: pointer;
+}
+.tok-chip.clickable:hover {
+  border-color: var(--accent);
+}
+.tok-chip.off {
+  opacity: 0.45;
 }
 .seg-sm button {
   padding: 4px 10px;
@@ -907,12 +1066,6 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
 }
 
-/* Clickable token-type chips that toggle their layer in the daily chart. */
-.tok-hint {
-  font-size: var(--fs-12);
-  line-height: var(--lh-12);
-  color: var(--text-3);
-}
 .tok-filters {
   display: flex;
   flex-wrap: wrap;
@@ -928,18 +1081,6 @@ onUnmounted(() => {
   background: var(--card-bg, color-mix(in srgb, var(--paper) 3%, transparent));
   font-family: var(--segoe);
   font-size: var(--fs-13);
-  cursor: pointer;
-  transition: background 120ms, border-color 120ms, opacity 120ms;
-}
-.tok-chip:hover {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--paper) 6%, transparent);
-}
-.tok-chip.off {
-  opacity: 0.5;
-}
-.tok-chip.off .tok-name {
-  text-decoration: line-through;
 }
 .tok-check {
   width: 16px;

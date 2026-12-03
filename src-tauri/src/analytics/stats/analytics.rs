@@ -8,6 +8,43 @@ pub use crate::contracts::analytics_read::*;
 
 use super::StatsDb;
 
+pub const PROVIDER_SQL_EXPR: &str = "CASE
+    WHEN LOWER(model) LIKE '%claude%' OR LOWER(model) LIKE '%opus%'
+      OR LOWER(model) LIKE '%sonnet%' OR LOWER(model) LIKE '%haiku%'
+      OR LOWER(model) LIKE '%fable%' THEN 'anthropic'
+    WHEN LOWER(model) LIKE '%gpt%' OR LOWER(model) LIKE '%codex%'
+      OR LOWER(model) LIKE '%sol%' OR LOWER(model) LIKE '%terra%'
+      OR LOWER(model) LIKE '%luna%' OR LOWER(model) LIKE 'o1%'
+      OR LOWER(model) LIKE 'o3%' OR LOWER(model) LIKE 'o4%' THEN 'openai'
+    WHEN LOWER(model) LIKE '%gemini%' THEN 'gemini'
+    WHEN LOWER(model) LIKE '%glm%' THEN 'glm'
+    ELSE 'other' END";
+
+fn provider_filter(providers: Option<&[String]>) -> String {
+    let Some(providers) = providers.filter(|values| !values.is_empty()) else {
+        return String::new();
+    };
+    let allowed = ["anthropic", "openai", "gemini", "glm", "other"];
+    let values: Vec<String> = allowed
+        .iter()
+        .filter(|value| providers.iter().any(|provider| provider == **value))
+        .map(|value| format!("'{value}'"))
+        .collect();
+    if values.is_empty() {
+        " AND 0".into()
+    } else {
+        format!(" AND ({PROVIDER_SQL_EXPR}) IN ({})", values.join(","))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DailyProviderPoint {
+    pub date: String,
+    pub provider: String,
+    pub total_tokens: i64,
+    pub cost: f64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DailyPoint {
     pub date: String, // local YYYY-MM-DD
@@ -113,6 +150,7 @@ pub struct Productivity {
 #[derive(Debug, Serialize)]
 pub struct Analytics {
     pub daily: Vec<DailyPoint>,
+    pub daily_by_provider: Vec<DailyProviderPoint>,
     pub by_model: Vec<ModelUsage>,
     pub by_project: Vec<ProjectUsage>,
     /// Sessions whose token usage is a statistical outlier vs the rest of the
@@ -282,6 +320,17 @@ fn cache_savings_for(
     to: &str,
     project: Option<&str>,
 ) -> Result<f64, rusqlite::Error> {
+    cache_savings_for_filtered(conn, from, to, project, None)
+}
+
+fn cache_savings_for_filtered(
+    conn: &Connection,
+    from: &str,
+    to: &str,
+    project: Option<&str>,
+    providers: Option<&[String]>,
+) -> Result<f64, rusqlite::Error> {
+    let provider_clause = provider_filter(providers);
     let proj = if project.is_some() {
         format!(" AND {} = ?3", resolved_project("project"))
     } else {
@@ -289,7 +338,7 @@ fn cache_savings_for(
     };
     let sql = format!(
         "SELECT model, COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_create),0)
-         FROM cc_usage WHERE ts >= ?1 AND ts < ?2{proj}
+         FROM cc_usage WHERE ts >= ?1 AND ts < ?2{proj}{provider_clause}
          GROUP BY model"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -308,17 +357,34 @@ fn cache_savings_for(
     for (model, cr, cc) in rows {
         if let Some((pin, _pout)) = crate::analytics::cc::price_per_mtok(&model) {
             savings += (cr as f64 * pin * 0.9 - cc as f64 * pin * 0.25) / 1_000_000.0;
+        } else if let Some((pin, pcached, _pout)) = crate::analytics::gemini::price_per_mtok(&model)
+        {
+            savings += (cr as f64 * (pin - pcached)) / 1_000_000.0;
+        } else if let Some((pin, pcached, _pout)) = crate::analytics::glm::price_per_mtok(&model) {
+            savings += (cr as f64 * (pin - pcached)) / 1_000_000.0;
         }
     }
     Ok(savings)
 }
 
 fn totals_for(conn: &Connection, from: &str, to: &str) -> Result<Totals, rusqlite::Error> {
+    totals_for_filtered(conn, from, to, None)
+}
+
+fn totals_for_filtered(
+    conn: &Connection,
+    from: &str,
+    to: &str,
+    providers: Option<&[String]>,
+) -> Result<Totals, rusqlite::Error> {
+    let provider_clause = provider_filter(providers);
     let mut totals = conn.query_row(
-        "SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+        &format!(
+            "SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0),
                 COALESCE(SUM(cache_create),0), COALESCE(SUM(cache_read),0),
                 COALESCE(SUM(cost),0.0), COUNT(*), COUNT(DISTINCT session_id)
-         FROM cc_usage WHERE ts >= ?1 AND ts < ?2",
+         FROM cc_usage WHERE ts >= ?1 AND ts < ?2{provider_clause}"
+        ),
         params![from, to],
         |r| {
             let input: i64 = r.get(0)?;
@@ -339,7 +405,7 @@ fn totals_for(conn: &Connection, from: &str, to: &str) -> Result<Totals, rusqlit
             })
         },
     )?;
-    totals.cache_savings_usd = cache_savings_for(conn, from, to, None)?;
+    totals.cache_savings_usd = cache_savings_for_filtered(conn, from, to, None, providers)?;
     Ok(totals)
 }
 
@@ -375,8 +441,17 @@ fn trend_metrics_for(
     conn: &Connection,
     from: &str,
     to: &str,
+    providers: Option<&[String]>,
 ) -> Result<TrendMetrics, rusqlite::Error> {
-    let totals = totals_for(conn, from, to)?;
+    let totals = totals_for_filtered(conn, from, to, providers)?;
+    if providers.is_some_and(|values| !values.is_empty()) {
+        return Ok(TrendMetrics {
+            cost: totals.cost,
+            total_tokens: totals.total_tokens,
+            cache_hit_ratio: totals.cache_hit_ratio,
+            ..TrendMetrics::default()
+        });
+    }
     let productivity = productivity_for(conn, from, to, None, totals.cost, totals.total_tokens)?;
     let (_total, _errors, error_rate) = tool_error_fraction(conn, from, to)?;
     Ok(TrendMetrics {
@@ -564,6 +639,17 @@ fn sessions_in(
     to: &str,
     project: Option<&str>,
 ) -> Result<Vec<SessionUsage>, rusqlite::Error> {
+    sessions_in_filtered(conn, from, to, project, None)
+}
+
+fn sessions_in_filtered(
+    conn: &Connection,
+    from: &str,
+    to: &str,
+    project: Option<&str>,
+    providers: Option<&[String]>,
+) -> Result<Vec<SessionUsage>, rusqlite::Error> {
+    let provider_clause = provider_filter(providers);
     let rp = resolved_project("project");
     let where_proj = if project.is_some() {
         format!(" AND {rp} = ?3")
@@ -575,7 +661,7 @@ fn sessions_in(
                 SUM(input+output+cache_create+cache_read), SUM(cost), COUNT(*),
                 SUM(cache_create)
          FROM cc_usage
-         WHERE ts >= ?1 AND ts < ?2 AND session_id IS NOT NULL{where_proj}
+         WHERE ts >= ?1 AND ts < ?2 AND session_id IS NOT NULL{where_proj}{provider_clause}
          GROUP BY session_id"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -772,14 +858,24 @@ impl StatsDb {
     /// Bundle of analytics over [from, to): daily series, per-model breakdown,
     /// weekday×hour heatmap and totals. Day/heatmap buckets use local time.
     pub fn analytics(&self, from: &str, to: &str) -> Result<Analytics, rusqlite::Error> {
+        self.analytics_filtered(from, to, None)
+    }
+
+    pub fn analytics_filtered(
+        &self,
+        from: &str,
+        to: &str,
+        providers: Option<&[String]>,
+    ) -> Result<Analytics, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
+        let provider_clause = provider_filter(providers);
 
         let daily = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT date(ts,'localtime') d, SUM(input), SUM(output),
                         SUM(cache_create), SUM(cache_read), SUM(cost)
-                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2 GROUP BY d ORDER BY d",
-            )?;
+                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2{provider_clause} GROUP BY d ORDER BY d"
+            ))?;
             let rows = stmt
                 .query_map(params![from, to], |r| {
                     let input: i64 = r.get(1)?;
@@ -800,10 +896,31 @@ impl StatsDb {
             rows
         };
 
+        let daily_by_provider = {
+            let sql = format!(
+                "SELECT date(ts,'localtime') d, {PROVIDER_SQL_EXPR} provider,
+                        SUM(input+output+cache_create+cache_read), SUM(cost)
+                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2{provider_clause}
+                 GROUP BY d, provider ORDER BY d, provider"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![from, to], |r| {
+                    Ok(DailyProviderPoint {
+                        date: r.get(0)?,
+                        provider: r.get(1)?,
+                        total_tokens: r.get(2)?,
+                        cost: r.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
         let by_model = {
             let mut stmt = conn.prepare(
-                "SELECT model, SUM(input+output+cache_create+cache_read), SUM(cost), COUNT(*)
-                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2 GROUP BY model ORDER BY 2 DESC",
+                &format!("SELECT model, SUM(input+output+cache_create+cache_read), SUM(cost), COUNT(*)
+                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2{provider_clause} GROUP BY model ORDER BY 2 DESC"),
             )?;
             let rows = stmt
                 .query_map(params![from, to], |r| {
@@ -819,12 +936,12 @@ impl StatsDb {
         };
 
         let heatmap = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT CAST(strftime('%w',ts,'localtime') AS INTEGER) w,
                         CAST(strftime('%H',ts,'localtime') AS INTEGER) h,
                         SUM(input+output+cache_create+cache_read), SUM(cost)
-                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2 GROUP BY w, h",
-            )?;
+                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2{provider_clause} GROUP BY w, h"
+            ))?;
             let rows = stmt
                 .query_map(params![from, to], |r| {
                     Ok(HeatCell {
@@ -843,7 +960,7 @@ impl StatsDb {
             let sql = format!(
                 "SELECT {rp}, SUM(input+output+cache_create+cache_read), SUM(cost),
                         COUNT(*), COUNT(DISTINCT session_id)
-                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2 GROUP BY {rp} ORDER BY 2 DESC"
+                 FROM cc_usage WHERE ts >= ?1 AND ts < ?2{provider_clause} GROUP BY {rp} ORDER BY 2 DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -860,12 +977,13 @@ impl StatsDb {
             rows
         };
 
-        let sessions = sessions_in(&conn, from, to, None)?;
+        let sessions = sessions_in_filtered(&conn, from, to, None, providers)?;
         let anomalies = flag_anomalies(&sessions);
 
-        let totals = totals_for(&conn, from, to)?;
+        let totals = totals_for_filtered(&conn, from, to, providers)?;
         Ok(Analytics {
             daily,
+            daily_by_provider,
             by_model,
             by_project,
             anomalies,
@@ -881,12 +999,23 @@ impl StatsDb {
         prev_from: &str,
         prev_to: &str,
     ) -> Result<PeriodCompare, rusqlite::Error> {
+        self.analytics_compare_filtered(cur_from, cur_to, prev_from, prev_to, None)
+    }
+
+    pub fn analytics_compare_filtered(
+        &self,
+        cur_from: &str,
+        cur_to: &str,
+        prev_from: &str,
+        prev_to: &str,
+        providers: Option<&[String]>,
+    ) -> Result<PeriodCompare, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         Ok(PeriodCompare {
-            current: totals_for(&conn, cur_from, cur_to)?,
-            previous: totals_for(&conn, prev_from, prev_to)?,
-            current_trend: trend_metrics_for(&conn, cur_from, cur_to)?,
-            previous_trend: trend_metrics_for(&conn, prev_from, prev_to)?,
+            current: totals_for_filtered(&conn, cur_from, cur_to, providers)?,
+            previous: totals_for_filtered(&conn, prev_from, prev_to, providers)?,
+            current_trend: trend_metrics_for(&conn, cur_from, cur_to, providers)?,
+            previous_trend: trend_metrics_for(&conn, prev_from, prev_to, providers)?,
         })
     }
 
@@ -1818,6 +1947,221 @@ fn parse_duration_hours(start: &str, end: &str) -> Option<i64> {
 mod vendor_tests {
     use super::StatsDb;
     use std::path::Path;
+
+    #[test]
+    fn provider_classification_covers_aliases_and_case() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for (provider, models) in [
+            (
+                "anthropic",
+                vec!["CLAUDE", "opus", "sonnet", "haiku", "fable"],
+            ),
+            (
+                "openai",
+                vec![
+                    "GPT-5", "codex", "sol", "terra", "luna", "o1-mini", "o3", "o4-mini",
+                ],
+            ),
+            ("gemini", vec!["GEMINI-pro"]),
+            ("glm", vec!["GLM-4"]),
+            ("other", vec!["unknown", "", "foo-o3"]),
+        ] {
+            for model in models {
+                let actual: String = conn
+                    .query_row(
+                        &format!(
+                            "SELECT {} FROM (SELECT ?1 AS model)",
+                            super::PROVIDER_SQL_EXPR
+                        ),
+                        [model],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(actual, provider, "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn analytics_filters_providers_and_daily_breakdown() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "INSERT INTO cc_usage (message_id, ts, model, input, output, cache_create, cache_read, cost, session_id, project)
+             VALUES ('a1', '2026-01-01T10:00:00Z', 'CLAUDE-opus', 10, 20, 30, 40, 1.0, 'shared', 'a'),
+                    ('a2', '2026-01-01T10:01:00Z', 'fable', 1, 2, 3, 4, 0.5, 'a2', 'a'),
+                    ('o1', '2026-01-01T10:00:00Z', 'gpt-sol', 20, 0, 0, 0, 2.0, 'shared', 'o'),
+                    ('g1', '2026-01-01T10:00:00Z', 'Gemini-pro', 30, 0, 0, 0, 3.0, 'g1', 'g'),
+                    ('z1', '2026-01-01T10:00:00Z', 'GLM-4', 40, 0, 0, 0, 4.0, 'z1', 'z'),
+                    ('u1', '2026-01-01T10:00:00Z', 'unknown', 50, 0, 0, 0, 5.0, 'u1', 'u'),
+                    ('a3', '2026-01-02T10:00:00Z', 'sonnet', 60, 0, 0, 0, 6.0, 'a3', 'a'),
+                    ('end', '2026-01-03T00:00:00Z', 'claude', 900, 0, 0, 0, 90.0, 'end', 'a'),
+                    ('before', '2025-12-31T23:59:59Z', 'claude', 900, 0, 0, 0, 90.0, 'before', 'a');"
+        ).unwrap();
+        let from = "2026-01-01T00:00:00Z";
+        let to = "2026-01-03T00:00:00Z";
+        for (provider, tokens, cost, messages) in [
+            ("anthropic", 170, 7.5, 3),
+            ("openai", 20, 2.0, 1),
+            ("gemini", 30, 3.0, 1),
+            ("glm", 40, 4.0, 1),
+            ("other", 50, 5.0, 1),
+        ] {
+            let providers = vec![provider.to_string()];
+            let result = db.analytics_filtered(from, to, Some(&providers)).unwrap();
+            assert_eq!(result.totals.total_tokens, tokens);
+            assert_eq!(result.totals.cost, cost);
+            assert_eq!(result.totals.messages, messages);
+            assert_eq!(
+                result.by_model.iter().map(|r| r.total_tokens).sum::<i64>(),
+                tokens
+            );
+            assert_eq!(
+                result
+                    .by_project
+                    .iter()
+                    .map(|r| r.total_tokens)
+                    .sum::<i64>(),
+                tokens
+            );
+            assert_eq!(
+                result.heatmap.iter().map(|r| r.total_tokens).sum::<i64>(),
+                tokens
+            );
+            assert!(result
+                .daily_by_provider
+                .iter()
+                .all(|r| r.provider == provider));
+            assert_eq!(
+                result
+                    .daily_by_provider
+                    .iter()
+                    .map(|r| r.total_tokens)
+                    .sum::<i64>(),
+                tokens
+            );
+        }
+        let providers = vec!["anthropic".into(), "glm".into()];
+        let selected = db.analytics_filtered(from, to, Some(&providers)).unwrap();
+        assert_eq!(selected.totals.total_tokens, 210);
+        assert_eq!(selected.totals.cost, 11.5);
+        assert_eq!(selected.totals.sessions, 4);
+        let all = db.analytics(from, to).unwrap();
+        let none = db.analytics_filtered(from, to, None).unwrap();
+        let empty = db.analytics_filtered(from, to, Some(&[])).unwrap();
+        assert_eq!(
+            serde_json::to_value(&all).unwrap(),
+            serde_json::to_value(&none).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&all).unwrap(),
+            serde_json::to_value(&empty).unwrap()
+        );
+        assert_eq!(all.daily_by_provider.len(), 6);
+        let conn = db.conn.lock().unwrap();
+        let date: String = conn
+            .query_row("SELECT date('2026-01-01T10:00:00Z','localtime')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        drop(conn);
+        let point = all
+            .daily_by_provider
+            .iter()
+            .find(|p| p.date == date && p.provider == "anthropic")
+            .unwrap();
+        assert_eq!(point.total_tokens, 110);
+        assert_eq!(point.cost, 1.5);
+        for day in &all.daily {
+            let points: Vec<_> = all
+                .daily_by_provider
+                .iter()
+                .filter(|p| p.date == day.date)
+                .collect();
+            assert_eq!(
+                points.iter().map(|p| p.total_tokens).sum::<i64>(),
+                day.total_tokens
+            );
+            assert_eq!(points.iter().map(|p| p.cost).sum::<f64>(), day.cost);
+        }
+        let invalid = vec!["anthropic') OR 1=1 --".into()];
+        assert_eq!(
+            db.analytics_filtered(from, to, Some(&invalid))
+                .unwrap()
+                .totals
+                .messages,
+            0
+        );
+        let conn = db.conn.lock().unwrap();
+        let sessions =
+            super::sessions_in_filtered(&conn, from, to, None, Some(&providers)).unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.session_id == "shared")
+                .unwrap()
+                .total_tokens,
+            100
+        );
+        assert_eq!(
+            selected.totals.cache_savings_usd,
+            super::cache_savings_for_filtered(&conn, from, to, None, Some(&providers)).unwrap()
+        );
+    }
+
+    #[test]
+    fn analytics_compare_filters_both_periods() {
+        let db = StatsDb::open(Path::new(":memory:")).unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "INSERT INTO cc_usage (message_id, ts, model, input, output, cache_create, cache_read, cost)
+             VALUES ('a0', '2026-01-01T10:00:00Z', 'haiku', 10, 0, 0, 0, 1.0),
+                    ('o0', '2026-01-01T10:00:00Z', 'codex', 20, 0, 0, 0, 2.0),
+                    ('a1', '2026-01-02T10:00:00Z', 'claude', 30, 0, 0, 0, 3.0),
+                    ('o1', '2026-01-02T10:00:00Z', 'o3', 40, 0, 0, 0, 4.0);"
+        ).unwrap();
+        let providers = vec!["anthropic".into()];
+        let result = db
+            .analytics_compare_filtered(
+                "2026-01-02T00:00:00Z",
+                "2026-01-03T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                Some(&providers),
+            )
+            .unwrap();
+        assert_eq!(
+            (result.current.total_tokens, result.current.cost),
+            (30, 3.0)
+        );
+        assert_eq!(
+            (result.previous.total_tokens, result.previous.cost),
+            (10, 1.0)
+        );
+        assert_eq!(result.current_trend.total_tokens, 30);
+        assert_eq!(result.previous_trend.cost, 1.0);
+        assert!(result.current_trend.error_rate.is_none());
+        assert!(result.current_trend.cost_per_active_hour.is_none());
+        let all = db
+            .analytics_compare(
+                "2026-01-02T00:00:00Z",
+                "2026-01-03T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+            )
+            .unwrap();
+        let empty = db
+            .analytics_compare_filtered(
+                "2026-01-02T00:00:00Z",
+                "2026-01-03T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                Some(&[]),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&all).unwrap(),
+            serde_json::to_value(&empty).unwrap()
+        );
+    }
 
     #[test]
     fn analytics_ext_splits_cost_by_vendor() {

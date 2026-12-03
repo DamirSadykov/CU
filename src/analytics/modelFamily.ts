@@ -7,6 +7,8 @@ export type ModelFamily =
   | "anthropic-sonnet"
   | "anthropic-haiku"
   | "anthropic"
+  | "google-gemini"
+  | "zhipu-glm"
   | "unknown";
 
 /** Stable visual family independent of aliases such as `opus` vs full IDs. */
@@ -21,6 +23,8 @@ export function modelFamily(model?: string | null, provider?: string | null): Mo
   if (m.includes("sonnet")) return "anthropic-sonnet";
   if (m.includes("haiku")) return "anthropic-haiku";
   if (m.includes("claude") || p === "anthropic") return "anthropic";
+  if (m.includes("gemini") || p === "google" || p === "gemini") return "google-gemini";
+  if (m.includes("glm") || p === "zhipu" || p === "z.ai" || p === "glm") return "zhipu-glm";
   return "unknown";
 }
 
