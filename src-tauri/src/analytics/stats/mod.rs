@@ -845,17 +845,17 @@ mod tests {
         assert_eq!(db.cc_file_state("a.jsonl").unwrap().unwrap().size, 456);
     }
 
-    // --- migrations: v8–v16 ---
+    // --- migrations: v8–v18 ---
 
     #[test]
-    fn migration_count_advances_to_sixteen() {
+    fn migration_count_advances_to_eighteen() {
         let db = mem_db();
         let conn = db.conn.lock().unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, MIGRATIONS.len() as i64);
-        assert_eq!(MIGRATIONS.len(), 16);
+        assert_eq!(MIGRATIONS.len(), 18);
     }
 
     #[test]
