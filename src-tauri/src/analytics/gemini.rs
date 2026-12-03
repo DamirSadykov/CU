@@ -234,7 +234,7 @@ fn parse_transcript_file(
     (rows, byte_offset, project)
 }
 
-fn collect_transcripts(base: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn collect_transcripts(base: &Path) -> Vec<(String, PathBuf)> {
     let brain = base.join("brain");
     let Ok(entries) = std::fs::read_dir(&brain) else {
         return Vec::new();

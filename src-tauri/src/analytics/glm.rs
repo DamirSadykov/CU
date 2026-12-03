@@ -194,7 +194,7 @@ fn parse_zcode_file(path: &Path, start_offset: u64) -> (Vec<CcUsageRow>, u64) {
     (rows, byte_offset)
 }
 
-fn collect_zcode_rollouts(base: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_zcode_rollouts(base: &Path) -> Vec<PathBuf> {
     let rollout = base.join("cli").join("rollout");
     let Ok(entries) = std::fs::read_dir(&rollout) else {
         return Vec::new();

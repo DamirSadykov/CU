@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use crate::analytics::work_tree::WorkTurn;
-use crate::analytics::{cc, codex};
+use crate::analytics::{cc, codex, gemini, glm};
 
 pub const MODEL_VERSION: u32 = 1;
 
@@ -9,6 +9,8 @@ pub const MODEL_VERSION: u32 = 1;
 pub enum RestartProvider {
     OpenAi,
     Anthropic,
+    Glm,
+    Gemini,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,7 +105,7 @@ fn has_edit(turn: &WorkTurn) -> bool {
     turn.calls.iter().any(|call| {
         matches!(
             call.name.trim().to_ascii_lowercase().as_str(),
-            "write" | "edit" | "notebookedit" | "apply_patch"
+            "write" | "edit" | "notebookedit" | "apply_patch" | "edit_file"
         )
     })
 }
@@ -184,6 +186,14 @@ fn rates(provider: RestartProvider, model: &str) -> (f64, f64) {
             codex::cost_for(model, MTOK, 0, 0, 0) / MTOK as f64,
             codex::cost_for(model, 0, 0, 0, MTOK) / MTOK as f64,
         ),
+        RestartProvider::Glm => (
+            glm::cost_for(model, MTOK, 0, 0, 0) / MTOK as f64,
+            glm::cost_for(model, 0, 0, 0, MTOK) / MTOK as f64,
+        ),
+        RestartProvider::Gemini => (
+            gemini::cost_for(model, MTOK, 0, 0) / MTOK as f64,
+            gemini::cost_for(model, 0, 0, MTOK) / MTOK as f64,
+        ),
         RestartProvider::Anthropic => (
             cc::cost_for(model, MTOK, 0, 0, 0) / MTOK as f64,
             cc::cost_for(model, 0, 0, 0, MTOK) / MTOK as f64,
@@ -200,6 +210,16 @@ fn input_cost(provider: RestartProvider, turn: &WorkTurn) -> f64 {
             turn.cache_creation_tokens,
             turn.cache_read_tokens,
         ),
+        RestartProvider::Glm => glm::cost_for(
+            &turn.model,
+            turn.input_tokens,
+            0,
+            turn.cache_creation_tokens,
+            turn.cache_read_tokens,
+        ),
+        RestartProvider::Gemini => {
+            gemini::cost_for(&turn.model, turn.input_tokens, 0, turn.cache_read_tokens)
+        }
         RestartProvider::Anthropic => cc::cost_for(
             &turn.model,
             turn.input_tokens,
@@ -251,6 +271,29 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn glm_and_gemini_use_provider_rates_and_recognize_native_edits() {
+        for (provider, model, tool) in [
+            (RestartProvider::Glm, "glm-5.4", "Edit"),
+            (RestartProvider::Gemini, "gemini-2.5-pro", "edit_file"),
+        ] {
+            let mut turns = linear(100, 19_000, 1_000_000, 2);
+            for turn in &mut turns {
+                turn.model = model.into();
+                for call in &mut turn.calls {
+                    call.name = tool.into();
+                }
+            }
+            let point = calculate_restart_point(&turns, provider, &RestartPointParams::default());
+            assert_eq!(point.observed.first_edit_call, Some(3));
+            assert!(point
+                .scenarios
+                .iter()
+                .any(|scenario| scenario.save_usd > 0.0));
+            assert!(input_cost(provider, &turns[0]) > 0.0);
+        }
     }
 
     #[test]
