@@ -12,7 +12,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::analytics::stats::{CcUsageRow, StatsDb};
@@ -208,7 +209,138 @@ fn collect_zcode_rollouts(base: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn project_from_dir(dir: Option<&str>) -> Option<String> {
+    let raw = dir?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with("\\workspace\\default") || lower.ends_with("/workspace/default") {
+        return None;
+    }
+    Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn ingest_sqlite(db_path: &Path, db: &StatsDb) -> Result<usize, String> {
+    let Ok(meta) = std::fs::metadata(db_path) else {
+        return Ok(0);
+    };
+    let wal_path = db_path.with_file_name("db.sqlite-wal");
+    let wal_meta = std::fs::metadata(&wal_path).ok();
+    let combined_size = meta.len() as i64 + wal_meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+    let mtime = wal_meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .or_else(|| meta.modified().ok())
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+        .unwrap_or_default();
+
+    let key = db_path.to_string_lossy().to_string();
+    let states = db.cc_file_states().map_err(|e| e.to_string())?;
+    let first_sqlite_ingest = !states.contains_key(&key);
+    if let Some(previous) = states.get(&key) {
+        if previous.size == combined_size && previous.mtime == mtime {
+            return Ok(0);
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.session_id, s.directory, m.model_id,
+                    COALESCE(m.completed_at, m.started_at),
+                    COALESCE(m.input_tokens, 0),
+                    COALESCE(m.output_tokens, 0),
+                    COALESCE(m.cache_creation_input_tokens, 0),
+                    COALESCE(m.cache_read_input_tokens, 0)
+             FROM model_usage m
+             LEFT JOIN session s ON s.id = m.session_id
+             WHERE m.model_id IS NOT NULL AND m.model_id != ''",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows_iter = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut rows = Vec::new();
+    for item in rows_iter.flatten() {
+        let (id, session_id, directory, model, ts_ms, raw_input, output, cache_create, cache_read) =
+            item;
+        let model = model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        let Some(ms) = ts_ms else { continue };
+        let Some(dt) = Utc.timestamp_millis_opt(ms).single() else {
+            continue;
+        };
+        let input = raw_input.saturating_sub(cache_read).max(0);
+        if input + output + cache_create + cache_read == 0 {
+            continue;
+        }
+        rows.push(CcUsageRow {
+            message_id: format!("zcode-db:{id}"),
+            ts: dt.to_rfc3339(),
+            model: model.to_string(),
+            input,
+            output,
+            cache_create,
+            cache_read,
+            cost: cost_for(model, input, output, cache_create, cache_read),
+            session_id: session_id.map(|s| format!("zcode:{s}")),
+            project: project_from_dir(directory.as_deref()),
+            is_subagent: false,
+            agent_name: None,
+            agent_id: None,
+            tool_uses: Vec::new(),
+            service_tier: None,
+            git_commits: 0,
+            git_pushes: 0,
+        });
+    }
+
+    if first_sqlite_ingest {
+        // Remove legacy rollout rows (`zcode:<uuid>`) so they are not double-counted with `zcode-db:`.
+        let _ = db.cc_delete_by_message_prefix("zcode:");
+    }
+    let inserted = if !rows.is_empty() {
+        db.cc_upsert(&rows).map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+    db.cc_set_file_state(&key, combined_size, &mtime, 0, None)
+        .map_err(|e| e.to_string())?;
+    Ok(inserted)
+}
+
 pub fn ingest(base: &Path, db: &StatsDb) -> Result<usize, String> {
+    let sqlite_path = base.join("cli").join("db").join("db.sqlite");
+    if sqlite_path.is_file() {
+        return ingest_sqlite(&sqlite_path, db);
+    }
     let files = collect_zcode_rollouts(base);
     if files.is_empty() {
         return Ok(0);

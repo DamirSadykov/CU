@@ -275,13 +275,38 @@ const tokenBreakdown = computed(() => {
 
 // Token types the user has hidden from the daily chart (e.g. mute cache_read
 // to see the rest at a usable scale).
+const hiddenTokens = ref<Set<TokenKey>>(new Set());
+function toggleToken(k: TokenKey) {
+  if (effectiveChartMode.value !== "tokens") return;
+  const next = new Set(hiddenTokens.value);
+  if (next.has(k)) next.delete(k);
+  else next.add(k);
+  hiddenTokens.value = next;
+  if (props.active) renderCharts();
+}
+
 // Time chart granularity: per-day or aggregated into weeks (Monday-anchored).
 type Gran = "day" | "week";
 const granularity = ref<Gran>("day");
 
+// Chart display mode: grouped bars by provider, stacked bars by provider, or stacked by token type.
+type ChartMode = "grouped" | "stacked" | "tokens";
+const chartMode = ref<ChartMode>("grouped");
+const effectiveChartMode = computed<ChartMode>(() =>
+  metric.value === "cost" && chartMode.value === "tokens" ? "grouped" : chartMode.value,
+);
+
 interface ChartPoint {
   label: string;
   values: Record<ChartProviderId, { tokens: number; cost: number }>;
+}
+
+interface TokenChartPoint {
+  label: string;
+  input: number;
+  output: number;
+  cache_create: number;
+  cache_read: number;
 }
 
 function emptyProviderValues(): ChartPoint["values"] {
@@ -318,6 +343,25 @@ const chartPoints = computed<ChartPoint[]>(() => {
     const value = a.values[chartProvider(p.provider)];
     value.tokens += p.total_tokens;
     value.cost += p.cost;
+  }
+  return [...buckets.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([, value]) => value);
+});
+
+const tokenChartPoints = computed<TokenChartPoint[]>(() => {
+  const daily = data.value?.daily ?? [];
+  const buckets = new Map<string, TokenChartPoint>();
+  const bucketKey = (date: string) => granularity.value === "day" ? date : mondayOf(date);
+  for (const p of daily) {
+    const key = bucketKey(p.date);
+    let a = buckets.get(key);
+    if (!a) {
+      a = { label: fmtDay(key, locale.value), input: 0, output: 0, cache_create: 0, cache_read: 0 };
+      buckets.set(key, a);
+    }
+    a.input += p.input;
+    a.output += p.output;
+    a.cache_create += p.cache_create;
+    a.cache_read += p.cache_read;
   }
   return [...buckets.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([, value]) => value);
 });
@@ -465,18 +509,44 @@ function renderCharts() {
 
   if (dailyCanvas.value) {
     dailyChart?.destroy();
-    const pts = chartPoints.value;
-    const labels = pts.map((p) => p.label);
     const isCost = metric.value === "cost";
-    const datasets = CHART_PROVIDERS.filter((provider) =>
-      d.daily_by_provider.some((point) => chartProvider(point.provider) === provider.id),
-    ).map((provider) => ({
-      label: t(provider.label),
-      data: pts.map((p) => isCost ? p.values[provider.id].cost : p.values[provider.id].tokens),
-      backgroundColor: provider.color,
-      stack: "provider",
-      maxBarThickness: 26,
-    }));
+    const mode = effectiveChartMode.value;
+    const isTokenMode = mode === "tokens" && !isCost;
+    const isStacked = mode === "stacked" || isTokenMode;
+
+    let labels: string[];
+    let datasets: {
+      label: string;
+      data: number[];
+      backgroundColor: string;
+      stack?: string;
+      maxBarThickness: number;
+      borderRadius?: number;
+    }[];
+
+    if (isTokenMode) {
+      const pts = tokenChartPoints.value;
+      labels = pts.map((p) => p.label);
+      datasets = TOKEN_TYPES.filter((tt) => !hiddenTokens.value.has(tt.key)).map((tt) => ({
+        label: t(TOKEN_LABEL[tt.key]),
+        data: pts.map((p) => p[tt.key]),
+        backgroundColor: themeColor(tt.color),
+        stack: "tokens",
+        maxBarThickness: 26,
+      }));
+    } else {
+      const pts = chartPoints.value;
+      labels = pts.map((p) => p.label);
+      datasets = CHART_PROVIDERS.filter((provider) =>
+        d.daily_by_provider.some((point) => chartProvider(point.provider) === provider.id),
+      ).map((provider) => ({
+        label: t(provider.label),
+        data: pts.map((p) => isCost ? p.values[provider.id].cost : p.values[provider.id].tokens),
+        backgroundColor: provider.color,
+        ...(isStacked ? { stack: "provider" } : { borderRadius: 3 }),
+        maxBarThickness: isStacked ? 26 : 18,
+      }));
+    }
 
     dailyChart = new Chart(dailyCanvas.value, {
       type: "bar",
@@ -500,12 +570,12 @@ function renderCharts() {
         },
         scales: {
           x: {
-            stacked: true,
+            stacked: isStacked,
             grid: { display: false },
             ticks: { color: tickColor, font: { size: 11, family: "IBM Plex Mono", weight: 600 } },
           },
           y: {
-            stacked: true,
+            stacked: isStacked,
             grid: { color: gridColor },
             ticks: {
               color: tickColor,
@@ -564,7 +634,7 @@ watch(
     if (a) load();
   },
 );
-watch(granularity, () => {
+watch([granularity, chartMode], () => {
   if (props.active) renderCharts();
 });
 watch(locale, () => {
@@ -685,9 +755,16 @@ onUnmounted(() => {
       <div class="block">
         <div class="block-head">
           <div class="block-title">{{ t('analyticsUsage') }}</div>
-          <div class="seg seg-sm">
-            <button :class="{ on: granularity === 'day' }" @click="granularity = 'day'">{{ t('granDay') }}</button>
-            <button :class="{ on: granularity === 'week' }" @click="granularity = 'week'">{{ t('granWeek') }}</button>
+          <div class="block-head-actions">
+            <div class="seg seg-sm">
+              <button :class="{ on: effectiveChartMode === 'grouped' }" @click="chartMode = 'grouped'">{{ t('chartGrouped') }}</button>
+              <button :class="{ on: effectiveChartMode === 'stacked' }" @click="chartMode = 'stacked'">{{ t('chartStacked') }}</button>
+              <button v-if="metric === 'tokens'" :class="{ on: effectiveChartMode === 'tokens' }" @click="chartMode = 'tokens'">{{ t('chartModeTokens') }}</button>
+            </div>
+            <div class="seg seg-sm">
+              <button :class="{ on: granularity === 'day' }" @click="granularity = 'day'">{{ t('granDay') }}</button>
+              <button :class="{ on: granularity === 'week' }" @click="granularity = 'week'">{{ t('granWeek') }}</button>
+            </div>
           </div>
         </div>
         <div class="chart-wrap"><canvas ref="dailyCanvas"></canvas></div>
@@ -698,21 +775,27 @@ onUnmounted(() => {
           <div class="block-title">{{ t('tokBreakdown') }}</div>
         </div>
         <div class="tok-filters">
-          <div
+          <button
             v-for="b in tokenBreakdown"
             :key="b.key"
+            type="button"
             class="tok-chip"
+            :class="{
+              clickable: effectiveChartMode === 'tokens',
+              off: effectiveChartMode === 'tokens' && hiddenTokens.has(b.key),
+            }"
+            @click="toggleToken(b.key)"
           >
             <span
               class="tok-check"
               :style="{
-                background: b.color,
+                background: effectiveChartMode === 'tokens' && hiddenTokens.has(b.key) ? 'transparent' : b.color,
                 borderColor: b.color,
               }"
             ></span>
             <span class="tok-name">{{ t(TOKEN_LABEL[b.key]) }}</span>
             <span class="tok-val">{{ fmtTokens(b.value) }}</span>
-          </div>
+          </button>
         </div>
         <div class="tok-note">{{ t('tokCacheNote') }}</div>
       </div>
@@ -920,6 +1003,21 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.block-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tok-chip.clickable {
+  cursor: pointer;
+}
+.tok-chip.clickable:hover {
+  border-color: var(--accent);
+}
+.tok-chip.off {
+  opacity: 0.45;
 }
 .seg-sm button {
   padding: 4px 10px;

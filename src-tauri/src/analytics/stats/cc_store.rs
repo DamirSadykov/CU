@@ -359,6 +359,15 @@ impl StatsDb {
         Ok(())
     }
 
+    pub fn cc_delete_by_message_prefix(&self, prefix: &str) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let pattern = format!("{prefix}%");
+        conn.execute(
+            "DELETE FROM cc_usage WHERE message_id LIKE ?1",
+            params![pattern],
+        )
+    }
+
     /// The currently-active main session = the non-subagent session with the most
     /// recent assistant turn. Returns the metrics runtime insights need (issue
     /// #46): message count, the latest turn's timestamp + its predecessor's (the

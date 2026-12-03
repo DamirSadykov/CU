@@ -1238,7 +1238,9 @@ async fn ingest_cc_usage(
     config: tauri::State<'_, Mutex<AppConfig>>,
 ) -> Result<usize, String> {
     // Privacy gate: never touch local Claude/Codex logs unless the user opted in.
-    if !config.lock().unwrap().cc_analytics_enabled {
+    let enabled = config.lock().unwrap().cc_analytics_enabled;
+    if !enabled {
+        info!("ingest_cc_usage: skipped (cc_analytics_enabled=false)");
         return Ok(0);
     }
     let claude = claude_dir();
@@ -1248,19 +1250,38 @@ async fn ingest_cc_usage(
     let db = stats.inner().clone();
     // Disk-heavy walk/parse — keep it off the async runtime threads.
     tauri::async_runtime::spawn_blocking(move || {
-        let mut inserted = 0;
+        let mut cc_n = 0usize;
+        let mut codex_n = 0usize;
+        let mut gemini_n = 0usize;
+        let mut zcode_n = 0usize;
         if let Some(base) = claude {
-            inserted += cc::ingest(&base, &db)?;
+            match cc::ingest(&base, &db) {
+                Ok(n) => cc_n = n,
+                Err(e) => warn!("ingest_cc_usage: cc failed: {e}"),
+            }
         }
         if let Some(base) = codex {
-            inserted += codex::ingest(&base, &db)?;
+            match codex::ingest(&base, &db) {
+                Ok(n) => codex_n = n,
+                Err(e) => warn!("ingest_cc_usage: codex failed: {e}"),
+            }
         }
         if let Some(base) = gemini {
-            inserted += analytics::gemini::ingest(&base, &db)?;
+            match analytics::gemini::ingest(&base, &db) {
+                Ok(n) => gemini_n = n,
+                Err(e) => warn!("ingest_cc_usage: gemini failed: {e}"),
+            }
         }
         if let Some(base) = zcode {
-            inserted += analytics::glm::ingest(&base, &db)?;
+            match analytics::glm::ingest(&base, &db) {
+                Ok(n) => zcode_n = n,
+                Err(e) => warn!("ingest_cc_usage: zcode failed: {e}"),
+            }
         }
+        let inserted = cc_n + codex_n + gemini_n + zcode_n;
+        info!(
+            "ingest_cc_usage: inserted={inserted} (cc={cc_n}, codex={codex_n}, gemini={gemini_n}, zcode={zcode_n})"
+        );
         Ok(inserted)
     })
     .await

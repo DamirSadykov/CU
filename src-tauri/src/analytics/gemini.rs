@@ -14,10 +14,19 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::analytics::cc;
 use crate::analytics::stats::{CcUsageRow, StatsDb};
+
+const GEMINI_STATE_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct GeminiFileState {
+    v: u32,
+    project: Option<String>,
+}
 
 /// Resolve the Antigravity CLI data directory: `ANTIGRAVITY_CLI_DIR` if set,
 /// else `~/.gemini/antigravity-cli`.
@@ -72,10 +81,63 @@ pub fn cost_for(model: &str, input: i64, output: i64, cache_read: i64) -> f64 {
     (input as f64 * pin + cache_read as f64 * pcached + output as f64 * pout) / 1_000_000.0
 }
 
-fn parse_transcript_line(line: &str, conversation_id: &str) -> Option<CcUsageRow> {
+fn project_from_path_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unquoted = serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
+    let lower = unquoted.to_ascii_lowercase();
+    if lower.contains("\\.gemini\\")
+        || lower.contains("/.gemini/")
+        || lower.contains("\\appdata\\")
+        || lower.contains("/appdata/")
+    {
+        return None;
+    }
+    let mut cur = Path::new(&unquoted);
+    if !cur.is_absolute() {
+        return None;
+    }
+    // Walk up looking for a `.git` marker to find the workspace root.
+    loop {
+        if cur.join(".git").exists() {
+            return cur
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn detect_project_from_value(v: &Value) -> Option<String> {
+    let calls = v.get("tool_calls")?.as_array()?;
+    for call in calls {
+        let Some(args) = call.get("args").and_then(Value::as_object) else {
+            continue;
+        };
+        for key in ["Path", "Cwd", "path", "cwd"] {
+            if let Some(raw) = args.get(key).and_then(Value::as_str) {
+                if let Some(proj) = project_from_path_str(raw) {
+                    return Some(proj);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_transcript_line(
+    line: &str,
+    conversation_id: &str,
+    detected_project: &mut Option<String>,
+) -> Option<CcUsageRow> {
     let v: Value = serde_json::from_str(line).ok()?;
     if v.get("type")?.as_str()? != "PLANNER_RESPONSE" {
         return None;
+    }
+    if detected_project.is_none() {
+        *detected_project = detect_project_from_value(&v);
     }
     let model = v.get("model")?.as_str()?.trim();
     if model.is_empty() {
@@ -116,7 +178,7 @@ fn parse_transcript_line(line: &str, conversation_id: &str) -> Option<CcUsageRow
         cache_read,
         cost: cost_for(model, input, output, cache_read),
         session_id: Some(format!("agy:{conversation_id}")),
-        project: None,
+        project: detected_project.clone(),
         is_subagent: false,
         agent_name: None,
         agent_id: None,
@@ -131,17 +193,19 @@ fn parse_transcript_file(
     path: &Path,
     conversation_id: &str,
     start_offset: u64,
-) -> (Vec<CcUsageRow>, u64) {
+    initial_project: Option<String>,
+) -> (Vec<CcUsageRow>, u64, Option<String>) {
     let Ok(mut file) = File::open(path) else {
-        return (Vec::new(), start_offset);
+        return (Vec::new(), start_offset, initial_project);
     };
     if file.seek(SeekFrom::Start(start_offset)).is_err() {
-        return (Vec::new(), start_offset);
+        return (Vec::new(), start_offset, initial_project);
     }
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut byte_offset = start_offset;
     let mut rows = Vec::new();
+    let mut project = initial_project;
     loop {
         line.clear();
         let bytes = match reader.read_line(&mut line) {
@@ -152,13 +216,22 @@ fn parse_transcript_file(
             break;
         }
         byte_offset += bytes as u64;
-        if let Some(row) =
-            parse_transcript_line(line.trim_end_matches(['\r', '\n']), conversation_id)
-        {
+        if let Some(row) = parse_transcript_line(
+            line.trim_end_matches(['\r', '\n']),
+            conversation_id,
+            &mut project,
+        ) {
             rows.push(row);
         }
     }
-    (rows, byte_offset)
+    if let Some(ref proj) = project {
+        for row in &mut rows {
+            if row.project.is_none() {
+                row.project = Some(proj.clone());
+            }
+        }
+    }
+    (rows, byte_offset, project)
 }
 
 fn collect_transcripts(base: &Path) -> Vec<(String, PathBuf)> {
@@ -205,25 +278,37 @@ pub fn ingest(base: &Path, db: &StatsDb) -> Result<usize, String> {
             .unwrap_or_default();
         let key = path.to_string_lossy().to_string();
         let state = states.remove(&key);
-        if let Some(previous) = state.as_ref() {
+        let parsed_state = state
+            .as_ref()
+            .and_then(|s| s.parse_context.as_deref())
+            .and_then(|raw| serde_json::from_str::<GeminiFileState>(raw).ok())
+            .filter(|s| s.v == GEMINI_STATE_VERSION);
+        if let (Some(previous), Some(_)) = (state.as_ref(), parsed_state.as_ref()) {
             if previous.size == size && previous.mtime == mtime {
                 continue;
             }
         }
-        let start_offset = state
-            .as_ref()
-            .filter(|previous| {
-                size > previous.size
+        let (start_offset, initial_project) = match (state.as_ref(), parsed_state) {
+            (Some(previous), Some(st))
+                if size > previous.size
                     && previous.byte_offset >= 0
-                    && previous.byte_offset <= previous.size
-            })
-            .map(|previous| previous.byte_offset as u64)
-            .unwrap_or(0);
-        let (rows, byte_offset) = parse_transcript_file(&path, &conv_id, start_offset);
+                    && previous.byte_offset <= previous.size =>
+            {
+                (previous.byte_offset as u64, st.project)
+            }
+            _ => (0, None),
+        };
+        let (rows, byte_offset, project) =
+            parse_transcript_file(&path, &conv_id, start_offset, initial_project);
         if !rows.is_empty() {
             inserted += db.cc_upsert(&rows).map_err(|e| e.to_string())?;
         }
-        db.cc_set_file_state(&key, size, &mtime, byte_offset as i64, None)
+        let state_json = serde_json::to_string(&GeminiFileState {
+            v: GEMINI_STATE_VERSION,
+            project,
+        })
+        .ok();
+        db.cc_set_file_state(&key, size, &mtime, byte_offset as i64, state_json.as_deref())
             .map_err(|e| e.to_string())?;
     }
     Ok(inserted)
@@ -256,11 +341,12 @@ mod tests {
 
     #[test]
     fn parses_planner_response_and_ignores_other_types() {
+        let mut proj = None;
         let user_line = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-02T11:25:44Z","content":"hi"}"#;
-        assert!(parse_transcript_line(user_line, "conv-1").is_none());
+        assert!(parse_transcript_line(user_line, "conv-1", &mut proj).is_none());
 
         let planner_line = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T11:25:56Z","model":"gemini-4-neon-low","input_tokens":2740,"cache_read_tokens":8369,"output_tokens":128,"tool_calls":[{"name":"run_command"},{"name":"run_command"},{"name":"read_file"}]}"#;
-        let row = parse_transcript_line(planner_line, "conv-1").unwrap();
+        let row = parse_transcript_line(planner_line, "conv-1", &mut proj).unwrap();
         assert_eq!(row.message_id, "agy:conv-1:3");
         assert_eq!(row.session_id.as_deref(), Some("agy:conv-1"));
         assert_eq!(row.model, "gemini-4-neon-low");
