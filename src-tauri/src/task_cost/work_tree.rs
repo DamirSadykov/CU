@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::restart_store::{self, RestartParams};
 use crate::analytics::{
-    cc, codex_work_tree,
+    cc, codex_work_tree, provider_work_tree,
     restart_point::{calculate_restart_point, RestartPoint, RestartProvider},
     work_tree::{self, WorkTree, WorkTreeInterval},
 };
@@ -169,8 +169,8 @@ struct FileStamp {
     modified: u128,
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, CachedTree>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTree>>> = OnceLock::new();
+fn cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedTree>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedTree>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -205,6 +205,8 @@ pub fn build_task_work_tree(
     task_numbers: &HashMap<String, u32>,
     claude_base: Option<&Path>,
     codex_base: Option<&Path>,
+    zcode_base: Option<&Path>,
+    gemini_base: Option<&Path>,
     restart_params: &RestartParams,
     restart_points_path: Option<&Path>,
 ) -> TaskWorkTree {
@@ -217,6 +219,8 @@ pub fn build_task_work_tree(
         task_numbers,
         claude_base,
         codex_base,
+        zcode_base,
+        gemini_base,
         restart_params,
         restart_points_path,
         None,
@@ -233,6 +237,8 @@ pub(crate) fn build_task_work_tree_with_index(
     task_numbers: &HashMap<String, u32>,
     claude_base: Option<&Path>,
     codex_base: Option<&Path>,
+    zcode_base: Option<&Path>,
+    gemini_base: Option<&Path>,
     restart_params: &RestartParams,
     restart_points_path: Option<&Path>,
     transcripts: &TranscriptIndex,
@@ -246,6 +252,8 @@ pub(crate) fn build_task_work_tree_with_index(
         task_numbers,
         claude_base,
         codex_base,
+        zcode_base,
+        gemini_base,
         restart_params,
         restart_points_path,
         Some(transcripts),
@@ -262,6 +270,8 @@ fn build_task_work_tree_inner(
     task_numbers: &HashMap<String, u32>,
     claude_base: Option<&Path>,
     codex_base: Option<&Path>,
+    zcode_base: Option<&Path>,
+    gemini_base: Option<&Path>,
     restart_params: &RestartParams,
     restart_points_path: Option<&Path>,
     transcripts: Option<&TranscriptIndex>,
@@ -282,9 +292,14 @@ fn build_task_work_tree_inner(
     }
 
     for block in task_blocks {
-        let Some((tree, transcript, provider)) =
-            tree_for_block(block, claude_base, codex_base, transcripts)
-        else {
+        let Some((tree, transcript, provider)) = tree_for_block(
+            block,
+            claude_base,
+            codex_base,
+            zcode_base,
+            gemini_base,
+            transcripts,
+        ) else {
             continue;
         };
         let context = context_for_block(
@@ -313,6 +328,8 @@ fn build_task_work_tree_inner(
             let provider_name = match provider {
                 RestartProvider::OpenAi => "codex",
                 RestartProvider::Anthropic => "claude",
+                RestartProvider::Glm => "glm",
+                RestartProvider::Gemini => "gemini",
             };
             let _ = restart_store::append_if_new(
                 store,
@@ -570,6 +587,8 @@ fn tree_for_block(
     block: &TaskBlock,
     claude_base: Option<&Path>,
     codex_base: Option<&Path>,
+    zcode_base: Option<&Path>,
+    gemini_base: Option<&Path>,
     transcripts: Option<&TranscriptIndex>,
 ) -> Option<(WorkTree, PathBuf, RestartProvider)> {
     let interval = WorkTreeInterval {
@@ -579,17 +598,39 @@ fn tree_for_block(
     if let Some(index) = transcripts {
         let (path, provider) = index.get(&block.session)?;
         return match provider {
-            RestartProvider::Anthropic => cached(&path, work_tree::build_session_work_tree)
+            RestartProvider::Anthropic => {
+                cached(&path, &block.session, work_tree::build_session_work_tree)
+                    .ok()
+                    .map(|tree| (slice_tree(tree, &interval), path, provider))
+            }
+            RestartProvider::Glm | RestartProvider::Gemini => {
+                cached(&path, &block.session, |path| {
+                    provider_work_tree::build_provider_work_tree(path, &block.session)
+                })
                 .ok()
-                .map(|tree| (slice_tree(tree, &interval), path, provider)),
-            RestartProvider::OpenAi => cached(&path, codex_work_tree::build_codex_work_tree)
-                .ok()
-                .map(|tree| (slice_tree(tree, &interval), path, provider)),
+                .map(|tree| (slice_tree(tree, &interval), path, provider))
+            }
+            RestartProvider::OpenAi => cached(
+                &path,
+                &block.session,
+                codex_work_tree::build_codex_work_tree,
+            )
+            .ok()
+            .map(|tree| (slice_tree(tree, &interval), path, provider)),
         };
+    }
+    if let Some((path, provider)) =
+        provider_transcript_path(&block.session, zcode_base, gemini_base)
+    {
+        return cached(&path, &block.session, |path| {
+            provider_work_tree::build_provider_work_tree(path, &block.session)
+        })
+        .ok()
+        .map(|tree| (slice_tree(tree, &interval), path, provider));
     }
     if let Some(path) = claude_base.and_then(|base| cc::transcript_path(base, &block.session, None))
     {
-        return cached(&path, work_tree::build_session_work_tree)
+        return cached(&path, &block.session, work_tree::build_session_work_tree)
             .ok()
             .map(|tree| {
                 (
@@ -600,9 +641,13 @@ fn tree_for_block(
             });
     }
     let path = codex_base.and_then(|base| codex_transcript_path(base, &block.session))?;
-    cached(&path, codex_work_tree::build_codex_work_tree)
-        .ok()
-        .map(|tree| (slice_tree(tree, &interval), path, RestartProvider::OpenAi))
+    cached(
+        &path,
+        &block.session,
+        codex_work_tree::build_codex_work_tree,
+    )
+    .ok()
+    .map(|tree| (slice_tree(tree, &interval), path, RestartProvider::OpenAi))
 }
 
 /// Locate the transcript selected by the same provider precedence as a task
@@ -612,22 +657,35 @@ pub fn transcript_path_for_block(
     block: &TaskBlock,
     claude_base: Option<&Path>,
     codex_base: Option<&Path>,
+    zcode_base: Option<&Path>,
+    gemini_base: Option<&Path>,
 ) -> Option<PathBuf> {
-    claude_base
-        .and_then(|base| cc::transcript_path(base, &block.session, None))
-        .or_else(|| codex_base.and_then(|base| codex_transcript_path(base, &block.session)))
+    provider_transcript_path(&block.session, zcode_base, gemini_base)
+        .map(|(path, _)| path)
+        .or_else(|| {
+            claude_base
+                .and_then(|base| cc::transcript_path(base, &block.session, None))
+                .or_else(|| codex_base.and_then(|base| codex_transcript_path(base, &block.session)))
+        })
 }
 
 pub(crate) struct TranscriptIndex {
     claude: HashMap<String, PathBuf>,
     codex: HashMap<String, PathBuf>,
+    providers: HashMap<String, (PathBuf, RestartProvider)>,
 }
 
 impl TranscriptIndex {
-    pub(crate) fn build(claude_base: Option<&Path>, codex_base: Option<&Path>) -> Self {
+    pub(crate) fn build(
+        claude_base: Option<&Path>,
+        codex_base: Option<&Path>,
+        zcode_base: Option<&Path>,
+        gemini_base: Option<&Path>,
+    ) -> Self {
         let mut index = Self {
             claude: HashMap::new(),
             codex: HashMap::new(),
+            providers: HashMap::new(),
         };
         if let Some(base) = claude_base {
             index_claude_transcripts(base, &mut index.claude);
@@ -644,6 +702,22 @@ impl TranscriptIndex {
                 }
             }
         }
+        if let Some(base) = zcode_base {
+            for path in crate::analytics::glm::collect_zcode_rollouts(base) {
+                if let Some(session) = zcode_session_id(&path) {
+                    index
+                        .providers
+                        .insert(format!("zcode:{session}"), (path, RestartProvider::Glm));
+                }
+            }
+        }
+        if let Some(base) = gemini_base {
+            for (session, path) in crate::analytics::gemini::collect_transcripts(base) {
+                index
+                    .providers
+                    .insert(format!("agy:{session}"), (path, RestartProvider::Gemini));
+            }
+        }
         index
     }
 
@@ -652,17 +726,51 @@ impl TranscriptIndex {
     }
 
     fn get(&self, session: &str) -> Option<(PathBuf, RestartProvider)> {
-        self.claude
-            .get(session)
-            .cloned()
-            .map(|path| (path, RestartProvider::Anthropic))
-            .or_else(|| {
-                self.codex
-                    .get(session)
-                    .cloned()
-                    .map(|path| (path, RestartProvider::OpenAi))
-            })
+        self.providers.get(session).cloned().or_else(|| {
+            self.claude
+                .get(session)
+                .cloned()
+                .map(|path| (path, RestartProvider::Anthropic))
+                .or_else(|| {
+                    self.codex
+                        .get(session)
+                        .cloned()
+                        .map(|path| (path, RestartProvider::OpenAi))
+                })
+        })
     }
+}
+
+fn provider_transcript_path(
+    session: &str,
+    zcode_base: Option<&Path>,
+    gemini_base: Option<&Path>,
+) -> Option<(PathBuf, RestartProvider)> {
+    if let Some(id) = session.strip_prefix("zcode:") {
+        return crate::analytics::glm::collect_zcode_rollouts(zcode_base?)
+            .into_iter()
+            .find(|path| zcode_session_id(path).as_deref() == Some(id))
+            .map(|path| (path, RestartProvider::Glm));
+    }
+    if let Some(id) = session.strip_prefix("agy:") {
+        return crate::analytics::gemini::collect_transcripts(gemini_base?)
+            .into_iter()
+            .find(|(candidate, _)| candidate == id)
+            .map(|(_, path)| (path, RestartProvider::Gemini));
+    }
+    None
+}
+
+fn zcode_session_id(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let record: serde_json::Value = serde_json::from_str(&line).ok()?;
+            record.get("sessionId")?.as_str().map(str::to_string)
+        })
 }
 
 fn index_claude_transcripts(base: &Path, out: &mut HashMap<String, PathBuf>) {
@@ -736,12 +844,12 @@ fn in_interval(timestamp: &str, interval: &WorkTreeInterval) -> bool {
             .unwrap_or(true)
 }
 
-fn cached<F>(path: &Path, build: F) -> Result<WorkTree, String>
+fn cached<F>(path: &Path, session: &str, build: F) -> Result<WorkTree, String>
 where
     F: FnOnce(&Path) -> Result<WorkTree, String>,
 {
     let files = cache_files(path)?;
-    let key = path.to_path_buf();
+    let key = (path.to_path_buf(), session.to_string());
     if let Some(hit) = cache()
         .lock()
         .unwrap()
@@ -884,6 +992,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glm_and_gemini_traces_match_indexed_backfill_and_slice_task_intervals() {
+        let dir = std::env::temp_dir().join("task-work-tree-glm-gemini");
+        let zcode = dir.join("zcode");
+        let gemini = dir.join("gemini");
+        let rollout = zcode.join("cli/rollout/model-io-sess_test.jsonl");
+        let transcript = gemini.join("brain/test/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&rollout, concat!(
+            "broken\n",
+            r#"{"sessionId":"sess_test","requestId":"r1","completedAt":"2026-01-01T00:00:01Z","model":{"modelId":"glm-5.4"},"response":{"usage":{"inputTokens":1000,"cacheReadTokens":800,"outputTokens":20},"toolCalls":[{"id":"c1","name":"shell","input":{"command":"cargo check"}}]}}"#, "\n",
+            r#"{"sessionId":"sess_test","requestId":"r2","startedAt":"2026-01-01T00:00:03Z","response":{"modelId":"glm-5.4","usage":{"inputTokens":900,"outputTokens":10}}}"#, "\n"
+        )).unwrap();
+        std::fs::write(&transcript, concat!(
+            r#"{"type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-01-01T00:00:01Z","model":"gemini-2.5-pro","input_tokens":200,"cache_read_tokens":800,"output_tokens":20,"tool_calls":[{"name":"run_command","args":{"command":"cargo check"}}]}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-01-01T00:00:03Z","model":"gemini-2.5-pro","input_tokens":900,"output_tokens":10}"#, "\n"
+        )).unwrap();
+        let index = TranscriptIndex::build(None, None, Some(&zcode), Some(&gemini));
+        let params = RestartParams {
+            params: Default::default(),
+            rho_source: "default",
+        };
+        let store = dir.join("restart-points.jsonl");
+        for (session, path, provider) in [
+            ("zcode:sess_test", &rollout, "glm"),
+            ("agy:test", &transcript, "gemini"),
+        ] {
+            let block = TaskBlock {
+                task: "task".into(),
+                session: session.into(),
+                from: "2026-01-01T00:00:00Z".into(),
+                to: "2026-01-01T00:00:02Z".into(),
+                explicit: true,
+                source: "take".into(),
+                project: None,
+            };
+            assert_eq!(
+                transcript_path_for_block(&block, None, None, Some(&zcode), Some(&gemini)).as_ref(),
+                Some(path)
+            );
+            assert_eq!(index.path_for_block(&block).as_ref(), Some(path));
+            let direct = build_task_work_tree(
+                "task",
+                1,
+                &[block.clone()],
+                &[],
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                Some(&zcode),
+                Some(&gemini),
+                &params,
+                Some(&store),
+            );
+            let indexed = build_task_work_tree_with_index(
+                "task",
+                1,
+                &[block],
+                &[],
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                Some(&zcode),
+                Some(&gemini),
+                &params,
+                Some(&store),
+                &index,
+            );
+            assert_eq!(direct.sessions.len(), 1);
+            assert_eq!(direct.sessions[0].tree, indexed.sessions[0].tree);
+            let tree = &direct.sessions[0].tree;
+            assert_eq!(tree.session_id.as_deref(), Some(session));
+            assert_eq!(tree.turns.len(), 1);
+            assert_eq!(tree.input_tokens, 200);
+            assert_eq!(tree.cache_read_tokens, 800);
+            assert_eq!(tree.output_tokens, 20);
+            assert_eq!(tree.turns[0].calls.len(), 1);
+            assert!(tree.cost > 0.0);
+            assert_eq!(direct.sessions[0].context.mode, ContextMode::Unknown);
+            let records = std::fs::read_to_string(&store).unwrap();
+            assert!(records
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|record| record["provider"] == provider));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn recognizes_runner_events_for_the_requested_task_number() {
         let events = vec![RunEvent {
             ts: "2026-01-01T00:00:01Z".into(),
@@ -952,6 +1152,8 @@ mod tests {
             &events,
             &[],
             &HashMap::new(),
+            None,
+            None,
             None,
             None,
             &RestartParams {
@@ -1136,7 +1338,7 @@ mod tests {
         )
         .unwrap();
 
-        let index = TranscriptIndex::build(None, Some(&dir));
+        let index = TranscriptIndex::build(None, Some(&dir), None, None);
         assert_eq!(index.codex.get(named_id), Some(&named));
         assert_eq!(index.codex.get(fallback_id), Some(&unusual));
         std::fs::remove_dir_all(dir).unwrap();

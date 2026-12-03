@@ -3,8 +3,9 @@ export function fallbackCatalog(config) {
 }
 
 export function validModelId(provider, model) {
-  if (provider !== "anthropic" && provider !== "openai") return false;
+  if (!["anthropic", "openai", "glm", "gemini"].includes(provider)) return false;
   if (typeof model !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:/+-]*(?:\[[a-zA-Z0-9]+\])?$/.test(model)) return false;
+  if (provider === "glm" || provider === "gemini") return model.toLowerCase().startsWith(`${provider}-`);
   return provider === "openai" ? !/^claude-/i.test(model) : !/^gpt-/i.test(model);
 }
 

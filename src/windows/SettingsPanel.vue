@@ -393,8 +393,12 @@ const providerNames = Object.keys(agentProviderManifest.providers) as AgentProvi
 function fallbackModels(provider: AgentProvider): AgentModelCatalog {
   return fallbackCatalog(agentProviderManifest.providers[provider]);
 }
-const catalogs = ref<Record<AgentProvider, AgentModelCatalog>>({ openai: fallbackModels("openai"), anthropic: fallbackModels("anthropic") });
-const catalogBusy = ref({ openai: false, anthropic: false });
+const catalogs = ref<Record<AgentProvider, AgentModelCatalog>>(
+  Object.fromEntries(providerNames.map((provider) => [provider, fallbackModels(provider)])) as Record<AgentProvider, AgentModelCatalog>,
+);
+const catalogBusy = ref<Record<AgentProvider, boolean>>(
+  Object.fromEntries(providerNames.map((provider) => [provider, false])) as Record<AgentProvider, boolean>,
+);
 async function loadModelCatalog(provider: AgentProvider) {
   if (catalogBusy.value[provider]) return;
   catalogBusy.value[provider] = true;

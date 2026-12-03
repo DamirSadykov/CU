@@ -20,6 +20,8 @@ pub struct RestartBackfillPaths {
     pub restart_points: PathBuf,
     pub claude_base: Option<PathBuf>,
     pub codex_base: Option<PathBuf>,
+    pub zcode_base: Option<PathBuf>,
+    pub gemini_base: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,8 +41,12 @@ pub fn backfill(
 ) -> RestartBackfillResult {
     let events = task_sessions::load(&paths.task_sessions);
     let blocks = task_sessions::blocks(&events, &HashMap::new());
-    let transcripts =
-        TranscriptIndex::build(paths.claude_base.as_deref(), paths.codex_base.as_deref());
+    let transcripts = TranscriptIndex::build(
+        paths.claude_base.as_deref(),
+        paths.codex_base.as_deref(),
+        paths.zcode_base.as_deref(),
+        paths.gemini_base.as_deref(),
+    );
     let current_records = load_current_records(&paths.restart_points);
     let pending: Vec<TaskBlock> = blocks
         .into_iter()
@@ -75,6 +81,8 @@ pub fn backfill(
             task_numbers,
             paths.claude_base.as_deref(),
             paths.codex_base.as_deref(),
+            paths.zcode_base.as_deref(),
+            paths.gemini_base.as_deref(),
             &params,
             Some(&paths.restart_points),
             &transcripts,
@@ -135,6 +143,68 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn backfills_glm_and_gemini_once_per_transcript_stamp() {
+        let dir = std::env::temp_dir().join("restart-backfill-glm-gemini");
+        let zcode = dir.join("zcode");
+        let gemini = dir.join("gemini");
+        let rollout = zcode.join("cli/rollout/model-io-test.jsonl");
+        let transcript = gemini.join("brain/test/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&rollout, concat!(
+            r#"{"sessionId":"test","requestId":"r1","completedAt":"2026-01-01T00:00:01Z","model":{"modelId":"glm-5.4"},"response":{"usage":{"inputTokens":100,"outputTokens":20}}}"#, "\n"
+        )).unwrap();
+        fs::write(&transcript, concat!(
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-01-01T00:00:01Z","model":"gemini-2.5-pro","input_tokens":100,"output_tokens":20}"#, "\n"
+        )).unwrap();
+        let paths = RestartBackfillPaths {
+            task_sessions: dir.join("task-sessions.jsonl"),
+            runs: dir.join("runs.jsonl"),
+            calibration: dir.join("restart-calibration.json"),
+            restart_points: dir.join("restart-points.jsonl"),
+            claude_base: None,
+            codex_base: None,
+            zcode_base: Some(zcode),
+            gemini_base: Some(gemini),
+        };
+        let mut events = String::new();
+        for (session, task) in [("zcode:test", "glm-task"), ("agy:test", "gemini-task")] {
+            for (event, timestamp) in [
+                ("start", "2026-01-01T00:00:00Z"),
+                ("end", "2026-01-01T00:00:02Z"),
+            ] {
+                events.push_str(&serde_json::json!({"ts": timestamp, "session": session, "task": task, "event": event, "source": "run-step"}).to_string());
+                events.push('\n');
+            }
+        }
+        fs::write(&paths.task_sessions, events).unwrap();
+        let task_numbers = HashMap::from([("glm-task".into(), 1), ("gemini-task".into(), 2)]);
+        assert_eq!(
+            backfill(&paths, &task_numbers),
+            RestartBackfillResult {
+                pending_blocks: 2,
+                calculated_tasks: 2
+            }
+        );
+        assert_eq!(load_current_records(&paths.restart_points).len(), 2);
+        assert_eq!(
+            backfill(&paths, &task_numbers),
+            RestartBackfillResult::default()
+        );
+        fs::write(&transcript, concat!(
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-01-01T00:00:01Z","model":"gemini-2.5-pro","input_tokens":2000,"output_tokens":20}"#, "\n"
+        )).unwrap();
+        assert_eq!(
+            backfill(&paths, &task_numbers),
+            RestartBackfillResult {
+                pending_blocks: 1,
+                calculated_tasks: 1
+            }
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ignores_open_or_non_runner_blocks_before_transcript_work() {
         let dir = std::env::temp_dir().join("restart-backfill-filter");
         let _ = fs::remove_dir_all(&dir);
@@ -158,6 +228,8 @@ mod tests {
             restart_points: dir.join("restart-points.jsonl"),
             claude_base: None,
             codex_base: None,
+            zcode_base: None,
+            gemini_base: None,
         };
         assert_eq!(
             backfill(&paths, &HashMap::new()),

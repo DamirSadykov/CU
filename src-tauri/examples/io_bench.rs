@@ -309,6 +309,8 @@ impl Bench {
             restart_points: self.work.join("restart-points.jsonl"),
             claude_base: self.claude.clone(),
             codex_base: self.codex.clone(),
+            zcode_base: None,
+            gemini_base: None,
         }
     }
 

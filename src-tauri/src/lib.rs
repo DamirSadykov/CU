@@ -1027,6 +1027,8 @@ fn spawn_restart_backfill(app: AppHandle) {
                 restart_points,
                 claude_base: claude_dir(),
                 codex_base: codex::codex_dir(),
+                zcode_base: analytics::glm::zcode_dir(),
+                gemini_base: analytics::gemini::gemini_dir(),
             };
             let task_numbers = board
                 .todos
@@ -2153,6 +2155,8 @@ async fn get_task_work_tree(
         &task_numbers,
         claude.as_deref(),
         codex.as_deref(),
+        analytics::glm::zcode_dir().as_deref(),
+        analytics::gemini::gemini_dir().as_deref(),
         &restart_params,
         Some(&restart_points),
     ))

@@ -9,6 +9,7 @@ pub mod gemini;
 pub mod glm;
 pub mod memory;
 pub mod project_groups;
+pub mod provider_work_tree;
 pub mod restart_point;
 pub mod stats;
 pub mod status;

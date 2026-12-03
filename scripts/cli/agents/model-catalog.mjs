@@ -17,7 +17,8 @@ function claudeModels(output) {
 }
 
 export function modelCatalog(provider, { bin, run = spawnSync } = {}) {
-  if (!Object.hasOwn(providers, provider)) throw new Error("expected provider: anthropic or openai");
+  if (!Object.hasOwn(providers, provider)) throw new Error(`expected provider: ${Object.keys(providers).join(", ")}`);
+  if (provider === "glm" || provider === "gemini") return fallbackCatalog(providers[provider]);
   const codex = provider === "openai";
   const { file, prefix } = splitBin(bin ?? (codex ? process.env.CODEX_BIN || "codex" : process.env.CLAUDE_BIN || "claude"));
   const args = codex ? ["debug", "models"] : ["-p", "--bare", "--no-session-persistence", "--strict-mcp-config",
