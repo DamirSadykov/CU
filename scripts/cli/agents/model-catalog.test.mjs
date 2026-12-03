@@ -47,4 +47,18 @@ describe("agent model discovery", () => {
     expect(allowedModel("openai", saved.model, catalog.models)).toBe(false);
     expect(allowedModel("anthropic", saved.model, [], saved)).toBe(false);
   });
+
+  it("returns fallback catalogs and validates model prefixes for glm and gemini", () => {
+    const glm = modelCatalog("glm");
+    expect(glm.source).toBe("fallback");
+    expect(glm.models).toContain("glm-5.1");
+    expect(allowedModel("glm", "glm-5.1", glm.models)).toBe(true);
+    expect(allowedModel("glm", "claude-opus-5-5", glm.models)).toBe(false);
+
+    const gemini = modelCatalog("gemini");
+    expect(gemini.source).toBe("fallback");
+    expect(gemini.models).toContain("gemini-3-pro");
+    expect(allowedModel("gemini", "gemini-3-pro", gemini.models)).toBe(true);
+    expect(allowedModel("gemini", "gpt-5.6-sol", gemini.models)).toBe(false);
+  });
 });
