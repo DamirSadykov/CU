@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui-tauri/v2/src-tauri/tauri.conf.json",
   "productName": "CU",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "com.cu.app",
   "build": {
     "beforeDevCommand": "npm run dev",
