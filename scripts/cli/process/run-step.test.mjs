@@ -24,7 +24,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { readTaskSessionEvents } from "../board/todos.mjs";
-import { saveAgentConfig } from "../agents/agents.mjs";
+import { emptyAgentConfig, saveAgentConfig } from "../agents/agents.mjs";
 import {
   buildStepPrompt,
   buildReviewPrompt,
@@ -798,6 +798,63 @@ describe("executeStep", () => {
 });
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+describe("Gemini runner routing", () => {
+  it("retains an observed conversation and closes its binding when agy fails before the final result", async () => {
+    const data = chain();
+    writeFileSync(boardFile(), JSON.stringify(data));
+    const config = emptyAgentConfig();
+    config.duties.worker.candidates = [{ provider: "gemini", model: "gemini-4-neon-low" }];
+    saveAgentConfig(config);
+    writeFileSync(fakeClaude, `
+import { readFileSync } from "node:fs";
+readFileSync(0, "utf8");
+console.log(JSON.stringify({ event: "init", conversation_id: "failed-conversation" }));
+process.stderr.write("quota exceeded");
+process.exitCode = 1;
+`);
+    const sessions = [];
+    const result = await executeStep({ task: taskOf(data, "id-3"), board: data, cwd: tmp,
+      agyBin: [process.execPath, fakeClaude], onSession: session => sessions.push(session) });
+    expect(result).toMatchObject({ ok: false, sessionId: "agy:failed-conversation", failureReason: "limit" });
+    expect(sessions).toEqual([expect.objectContaining({ engine: "agy", session: "agy:failed-conversation" })]);
+    expect(sessions[0].transcript).toContain(path.join("brain", "failed-conversation", ".system_generated", "logs", "transcript.jsonl"));
+    const events = readFileSync(journal(), "utf8").trim().split("\n").map(JSON.parse);
+    expect(events.map(event => event.event)).toEqual(["start", "end"]);
+  });
+
+  it.each(["worker", "review"])("runs %s using the official agy wire contract and binds a provider-prefixed session", async duty => {
+    const data = chain();
+    writeFileSync(boardFile(), JSON.stringify(data));
+    const config = emptyAgentConfig();
+    config.duties[duty] = { mode: duty === "worker" ? "always" : "agent", candidates: [{ provider: "gemini", model: "gemini-4-neon-low" }] };
+    saveAgentConfig(config);
+    writeFileSync(fakeClaude, `
+import { readFileSync, writeFileSync } from "node:fs";
+const input = JSON.parse(readFileSync(0, "utf8"));
+if (input.event !== "user" || input.message.role !== "user" || !input.message.content) process.exit(2);
+writeFileSync(process.env.FAKE_ECHO, JSON.stringify({ argv: process.argv.slice(2), input }));
+console.log(JSON.stringify({ event: "init", conversation_id: "gemini-test" }));
+console.log(JSON.stringify({ event: "result", result: { conversation_id: "gemini-test", status: "SUCCESS",
+response: "No findings.\\nVERDICT: approve\\n## HANDOFF\\nwrote it", usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 800 } } }));
+`);
+    const echo = path.join(tmp, "agy-echo.json");
+    const options = { task: taskOf(data, "id-3"), board: data, cwd: tmp, agyBin: [process.execPath, fakeClaude],
+      claudeBin: path.join(tmp, "must-not-run-claude.exe"), codexBin: path.join(tmp, "must-not-run-codex.exe"),
+      env: { ...process.env, FAKE_ECHO: echo }, inherit: "parent-conversation" };
+    const result = duty === "worker" ? await executeStep(options) : await executeReview(options);
+    expect(result, result.error).toMatchObject({ ok: true, provider: "gemini", sessionId: "agy:gemini-test", guard: "absent" });
+    expect(result.costUsd).toBeCloseTo((100 * 3 + 20 * 15 + 800 * .15) / 1e6);
+    if (duty === "worker") expect(result).toMatchObject({ inherit_dropped: true, startMode: "fresh", parentSession: null });
+    else expect(result.approved).toBe(true);
+    const seen = JSON.parse(readFileSync(echo, "utf8"));
+    expect(seen.argv).toContain(duty === "worker" ? "accept-edits" : "plan");
+    expect(seen.argv).not.toContain("parent-conversation");
+    expect(seen.argv).not.toContain("--dangerously-skip-permissions");
+    const events = readFileSync(journal(), "utf8").trim().split("\n").map(JSON.parse);
+    expect(events.map(event => event.session_id || event.session)).toEqual(["agy:gemini-test", "agy:gemini-test"]);
+  });
+});
 
 describe("executeStep · OpenAI routing", () => {
   it("reads the Codex session's FileChange paths under the workspace", async () => {

@@ -102,6 +102,7 @@
       "../scripts/cli/agents/providers.mjs": "scripts/cli/agents/providers.mjs",
       "../scripts/cli/models/engine.mjs": "scripts/cli/models/engine.mjs",
       "../scripts/cli/models/claude-code.mjs": "scripts/cli/models/claude-code.mjs",
+      "../scripts/cli/models/agy.mjs": "scripts/cli/models/agy.mjs",
       "../scripts/cli/models/codex.mjs": "scripts/cli/models/codex.mjs",
       "../scripts/cli/models/providers.mjs": "scripts/cli/models/providers.mjs",
       "../scripts/cli/models/openai-prices.json": "scripts/cli/models/openai-prices.json",

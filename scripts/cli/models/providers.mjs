@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { CLAUDE_CODE_ENGINE } from "./claude-code.mjs";
+import { AGY_ENGINE } from "./agy.mjs";
 import { CODEX_ENGINE } from "./codex.mjs";
 
 // Shared with src-tauri/src/analytics/codex.rs. Keeping the model-family
@@ -29,12 +30,24 @@ export function openAiCost(model, usage, profile = {}) {
   return (Math.max(0, input - cached - cacheWrite) * rates[0] + cached * rates[1] + cacheWrite * rates[0] * 1.25 + output * rates[2]) / 1_000_000;
 }
 
+export function geminiCost(model, usage) {
+  if (!usage || !String(model || "").toLowerCase().includes("gemini")) return null;
+  const m = model.toLowerCase();
+  const rates = /carbon|argon/.test(m) ? [4, 0.2, 20] : m.includes("neon") ? [3, 0.15, 15]
+    : m.includes("hydrogen") ? [1.5, 0.075, 7.5] : /3\.8|3\.6/.test(m) ? [0.75, 0.075, 3.75]
+    : m.includes("3.5") && /flash[-_]lite/.test(m) ? [0.3, 0.03, 2.5]
+    : /flash[-_]lite/.test(m) ? [0.1, 0.025, 0.4] : m.includes("flash") ? [0.3, 0.075, 2.5] : [1.25, 0.3125, 10];
+  return (Number(usage.input_tokens ?? 0) * rates[0] + Number(usage.cache_read_tokens ?? 0) * rates[1]
+    + Number(usage.output_tokens ?? 0) * rates[2]) / 1_000_000;
+}
+
 export class Provider {
   constructor(definition) { Object.assign(this, definition); Object.freeze(this); }
 }
 
 export const PROVIDERS = Object.freeze({
   anthropic: new Provider({ id: "anthropic", label: "Anthropic", engine: CLAUDE_CODE_ENGINE, cost: (_m, _u, parsed) => parsed?.costUsd ?? null }),
+  gemini: new Provider({ id: "gemini", label: "Gemini (Antigravity)", engine: AGY_ENGINE, cost: geminiCost }),
   openai: new Provider({ id: "openai", label: "OpenAI", engine: CODEX_ENGINE, cost: openAiCost }),
 });
 

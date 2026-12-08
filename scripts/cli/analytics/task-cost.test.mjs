@@ -321,6 +321,19 @@ describe("parseCodexEvidence", () => {
     expect(parseCodexEvidence(raw).moves).toEqual([]);
   });
 
+  it.each(["Script running with cell ID cell-77", { cell_id: "cell-77" }])("links exec cells through repeated wait calls: %j", (pending) => {
+    const raw = jsonl(
+      codexCall("a", "", { type: "custom_tool_call", name: "functions.exec", input: `text(await tools.exec_command({cmd: '${CLI} todos set status 42 done'}));` }),
+      codexResult("a", pending, { type: "custom_tool_call_output" }),
+      codexCall("ok", `${CLI} todos set status 43 done`), codexResult("ok", { exit_code: 0 }),
+      codexCall("poll1", "", { name: "functions.wait", arguments: JSON.stringify({ cell_id: "cell-77" }) }),
+      codexResult("poll1", pending),
+      codexCall("poll2", "", { name: "functions.wait", arguments: JSON.stringify({ cell_id: "cell-77" }) }),
+      codexResult("poll2", JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ exit_code: 1 }) }] })),
+    );
+    expect(parseCodexEvidence(raw).moves.map(move => move.ref)).toEqual(["43"]);
+  });
+
   it("supports response user messages and excludes injected and meta text", () => {
     const raw = jsonl(
       { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "t#42 <system-reminder>#99</system-reminder>" }] } },

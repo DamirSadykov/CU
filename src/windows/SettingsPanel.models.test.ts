@@ -41,6 +41,33 @@ describe("model choices in task settings", () => {
     expect(store.save).toHaveBeenCalledOnce();
   });
 
+  it("offers only runnable duty providers and filters stored analytics-only candidates", async () => {
+    store.get.mockImplementation(async (key: string) => key === "version" ? 5 : key === "duties" ? {
+      worker: { mode: "always", candidates: [{ provider: "glm", model: "glm-5.1" }, { provider: "gemini", model: "gemini-3-pro" }] },
+    } : undefined);
+    const props = { ...defaultSettings(), suggestedBudget: null };
+    const panel = (SettingsPanel as unknown as { setup: Function }).setup(props, { emit: vi.fn(), expose: vi.fn() });
+    await panel.loadAgentProfiles();
+    expect(panel.providerNames).toEqual(["anthropic", "openai", "gemini"]);
+    const worker = panel.agentProfiles.value.find((p: { duty: string }) => p.duty === "worker");
+    expect(worker.candidates.map((c: { provider: string }) => c.provider)).toEqual(["gemini"]);
+    panel.tab.value = "tasks";
+    panel.taskDetailsOpen.value = true;
+    await nextTick();
+    await Promise.resolve();
+    const html = await renderToString(createSSRApp({ ...SettingsPanel, setup: () => panel }, props));
+    expect(html).not.toContain('<option value="glm"');
+    expect(html).toContain('<option value="gemini"');
+    expect(html).toContain('<option value="anthropic"');
+    expect(html).toContain('<option value="openai"');
+    await panel.saveAgentProfiles();
+    expect(store.save).toHaveBeenCalledOnce();
+    store.save.mockClear();
+    worker.candidates[0] = { provider: "glm", model: "glm-5.1", reasoning_effort: "" };
+    await panel.saveAgentProfiles();
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
   it("loads only when choices are shown and preserves the selected ID across a failed refresh and reload", async () => {
     const props = { ...defaultSettings(), suggestedBudget: null };
     const setup = () => (SettingsPanel as unknown as { setup: Function }).setup(props, { emit: vi.fn(), expose: vi.fn() });

@@ -607,7 +607,7 @@ export function buildStepPrompt({ task, board, cwd, alongside = [], execution, a
   if (typeof task.budget_usd === "number")
     out += `Spend ceiling for this node: $${task.budget_usd}.\n`;
 
-  const toolRule = execution?.provider === "openai"
+  const toolRule = ["openai", "gemini"].includes(execution?.provider)
     ? "1. Do the work in the files. You may use the shell inside the workspace, but the harness\n" +
       "   owns and runs the declared check after you stop; do not edit or bypass that check.\n"
     : "1. Do the work in the files. You have no shell: the harness runs every command,\n" +
@@ -837,6 +837,7 @@ async function executeStepCandidate({
   timeoutMs = DEFAULT_STEP_TIMEOUT_MS,
   claudeBin = process.env.CLAUDE_BIN || "claude",
   codexBin = process.env.CODEX_BIN || "codex",
+  agyBin = process.env.AGY_BIN || "agy",
   allowedTools = DEFAULT_ALLOWED_TOOLS,
   permissionMode = "acceptEdits",
   env,
@@ -866,6 +867,33 @@ async function executeStepCandidate({
     prompt = buildStepPrompt({ task, board, cwd, alongside, execution, attempt, limit, priorChanges });
   } catch (e) {
     return { sessionId: "", ok: false, error: `prompt: ${e && e.message ? e.message : e}` };
+  }
+
+  if (execution.provider === "gemini") {
+    const startedAt = new Date().toISOString();
+    let observedSession = "";
+    const run = await createCandidate(execution).run({
+      bin: agyBin, sandbox: "workspace-write", cwd, timeoutMs, prompt, role: "worker",
+      env: brainSessionEnv(env, execution, "worker"),
+      spawn: (file, args, options) => spawnCaptured(file, args, { ...options, maxChars: MAX_STEP_CAPTURE_CHARS }),
+      onSession: session => {
+        if (bind && !observedSession) bindSession({ session, task, event: "start", ts: startedAt, execution });
+        observedSession = session;
+        const base = process.env.ANTIGRAVITY_CLI_DIR || path.join(homedir(), ".gemini", "antigravity-cli");
+        announce("agy", session, path.join(base, "brain", session.slice(4), ".system_generated", "logs", "transcript.jsonl"));
+      },
+    });
+    const actual = run.sessionId || observedSession;
+    if (bind && actual) {
+      if (actual !== observedSession) bindSession({ session: actual, task, event: "start", ts: startedAt, execution });
+      bindSession({ session: actual, task, event: "end", execution });
+    }
+    const error = run.error || (!actual ? "agy did not report a conversation id" : "");
+    return { provider: "gemini", agent: execution.name, model: execution.model, route: execution.route || null,
+      sessionId: actual, requestedMode: "fresh", startMode: actual ? "fresh" : "unknown", parentSession: null,
+      ok: !error, error, timedOut: run.timedOut, code: run.code, result: run.answer,
+      handoff: extractHandoff(run.answer), costUsd: run.costUsd, usage: run.usage, editedPaths: null,
+      stderr: clampOutput(run.stderr, MAX_CAPTURE_CHARS), prompt, failureReason: run.reason, guard: run.guard };
   }
 
   if (execution.provider === "openai") {
@@ -1018,7 +1046,8 @@ function candidateExecution(execution, candidate) {
   return { ...execution, ...candidate.profile, candidates: execution.candidates };
 }
 
-function candidateBin(candidate, claudeBin, codexBin) {
+function candidateBin(candidate, claudeBin, codexBin, agyBin = process.env.AGY_BIN || "agy") {
+  if (candidate.provider.id === "gemini") return agyBin;
   return candidate.provider.engine.id === "codex" ? codexBin : claudeBin;
 }
 
@@ -1055,12 +1084,16 @@ export async function executeStep(options = {}) {
   let spent = 0;
 
   for (const candidate of candidates) {
-    const bin = candidateBin(candidate, options.claudeBin || process.env.CLAUDE_BIN || "claude", options.codexBin || process.env.CODEX_BIN || "codex");
+    const bin = candidateBin(candidate, options.claudeBin || process.env.CLAUDE_BIN || "claude", options.codexBin || process.env.CODEX_BIN || "codex", options.agyBin || process.env.AGY_BIN || "agy");
     const check = candidateAvailable(candidate, bin, { sandbox: "workspace-write", allowedTools: options.allowedTools || DEFAULT_ALLOWED_TOOLS });
     if (!check.ok) {
       fallback.push({ provider: candidate.provider.id, model: candidate.model, reason: "missing" });
       priorEngine = candidate.provider.engine.id;
       continue;
+    }
+    if (inherit && candidate.provider.id === "gemini") {
+      inherit = "";
+      inheritDropped = true;
     }
     if (inherit && priorEngine && priorEngine !== candidate.provider.engine.id) {
       inherit = "";
@@ -1094,6 +1127,7 @@ async function executeReviewCandidate({
   timeoutMs = DEFAULT_STEP_TIMEOUT_MS,
   claudeBin = process.env.CLAUDE_BIN || "claude",
   codexBin = process.env.CODEX_BIN || "codex",
+  agyBin = process.env.AGY_BIN || "agy",
   env,
   bind = true,
   appData,
@@ -1111,6 +1145,28 @@ async function executeReviewCandidate({
     return { approved: true, ok: true, skipped: true, duty: "review", costUsd: 0, route: execution.route || null };
   const prompt = buildReviewPrompt({ task, workerResult, execution, appData, cwd, ownChanges, outsideChanges, retryContext, mutation });
   const candidate = createCandidate(execution);
+
+  if (execution.provider === "gemini") {
+    const startedAt = new Date().toISOString();
+    let observedSession = "";
+    const run = await candidate.run({
+      bin: agyBin, sandbox: "read-only", cwd, timeoutMs, prompt, role: "reviewer",
+      env: brainSessionEnv(env, execution, "reviewer"),
+      spawn: (file, args, options) => spawnCaptured(file, args, { ...options, maxChars: MAX_STEP_CAPTURE_CHARS }),
+      onSession: session => {
+        if (bind && !observedSession) bindSession({ session, task, event: "start", ts: startedAt, execution });
+        observedSession = session;
+      },
+    });
+    const session = run.sessionId || observedSession;
+    if (bind && session) {
+      if (session !== observedSession) bindSession({ session, task, event: "start", ts: startedAt, execution });
+      bindSession({ session, task, event: "end", execution });
+    }
+    return { ...parseReviewVerdict(run.answer), ok: run.ok, error: run.error, result: run.answer,
+      sessionId: session, duty: "review", provider: "gemini", model: execution.model,
+      route: execution.route || null, costUsd: run.costUsd, failureReason: run.reason, guard: run.guard, editedPaths: null };
+  }
 
   if (execution.provider === "openai") {
     const startedAt = new Date().toISOString();
@@ -1189,7 +1245,7 @@ export async function executeReview(options = {}) {
   let last = null;
   let spent = 0;
   for (const candidate of execution.candidates || []) {
-    const bin = candidateBin(candidate, options.claudeBin || process.env.CLAUDE_BIN || "claude", options.codexBin || process.env.CODEX_BIN || "codex");
+    const bin = candidateBin(candidate, options.claudeBin || process.env.CLAUDE_BIN || "claude", options.codexBin || process.env.CODEX_BIN || "codex", options.agyBin || process.env.AGY_BIN || "agy");
     const check = candidateAvailable(candidate, bin, { sandbox: "read-only", allowedTools: READ_ONLY_TOOLS });
     if (!check.ok) {
       fallback.push({ provider: candidate.provider.id, model: candidate.model, reason: "missing" });
