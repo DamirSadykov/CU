@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -9,27 +9,37 @@ use super::work_tree::{brief_input, WorkToolCall, WorkTree, WorkTurn};
 use super::{gemini, glm};
 
 pub fn build_provider_work_tree(path: &Path, session: &str) -> Result<WorkTree, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    build_provider_work_tree_files(&[path.to_path_buf()], session)
+}
+
+pub fn build_provider_work_tree_files(
+    paths: &[PathBuf],
+    session: &str,
+) -> Result<WorkTree, String> {
+    let path = paths.first().ok_or("no transcript files")?;
     let mut turns = Vec::new();
     let mut positions = HashMap::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let turn = if let Some(id) = session.strip_prefix("zcode:") {
-            zcode_turn(&record, id)
-        } else if session.starts_with("agy:") {
-            gemini_turn(&record)
-        } else {
-            return Err(format!("unsupported transcript session: {session}"));
-        };
-        if let Some(turn) = turn {
-            if let Some(&position) = positions.get(&turn.id) {
-                turns[position] = turn;
+    for path in paths {
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let turn = if let Some(id) = session.strip_prefix("zcode:") {
+                zcode_turn(&record, id)
+            } else if session.starts_with("agy:") {
+                gemini_turn(&record)
             } else {
-                positions.insert(turn.id.clone(), turns.len());
-                turns.push(turn);
+                return Err(format!("unsupported transcript session: {session}"));
+            };
+            if let Some(turn) = turn {
+                if let Some(&position) = positions.get(&turn.id) {
+                    turns[position] = turn;
+                } else {
+                    positions.insert(turn.id.clone(), turns.len());
+                    turns.push(turn);
+                }
             }
         }
     }

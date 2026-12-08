@@ -8,6 +8,7 @@ import {
   agentsBackupPath,
   agentsPath,
   checkAgentDuties,
+  invokeDutySync,
   assertAgentDutiesAvailable,
   DUTY_MODES,
   emptyAgentConfig,
@@ -21,6 +22,7 @@ import {
 } from "./agents.mjs";
 import { dutyModeReader } from "./duty-mode.mjs";
 import * as catalogs from "./model-catalog.mjs";
+import { isValidV5, storedCandidate } from "./migrate.mjs";
 
 describe("lifecycle duty map", () => {
   let dir;
@@ -42,6 +44,57 @@ describe("lifecycle duty map", () => {
     expect(resolveDuty("critic")).toMatchObject({ mode: "session", provider: "anthropic", model: "claude-sonnet-5-5" });
     expect(resolveDuty("architect")).toMatchObject({ mode: "agent", provider: "anthropic", model: "claude-opus-5-5" });
     expect(resolveDuty("review")).toMatchObject({ mode: "agent", provider: "anthropic", model: "claude-opus-5-5" });
+  });
+
+  it.each([['glm', 'glm-5.1']])("rejects analytics-only provider %s for duties and risk routes", (provider, model) => {
+    const candidate = { provider, model };
+    expect(storedCandidate(candidate)).toBeNull();
+    for (const position of [0, 1]) {
+      const cfg = emptyAgentConfig();
+      cfg.duties.worker.candidates[position] = candidate;
+      expect(isValidV5(cfg)).toBe(false);
+      saveAgentConfig(cfg);
+      expect(resolveDuty("worker").candidates.every(c => c.profile.provider !== provider)).toBe(true);
+    }
+    const cfg = emptyAgentConfig();
+    cfg.routes.high = { worker: [candidate] };
+    expect(isValidV5(cfg)).toBe(false);
+    saveAgentConfig(cfg);
+    expect(resolveDuty("worker", undefined, { risk: "high" }).candidates.every(c => c.profile.provider !== provider)).toBe(true);
+    expect(() => run(["set", "worker", "--provider", provider, "--model", model])).toThrow("invalid provider or model id");
+  });
+
+  it("accepts Gemini for duties and routes and checks the agy binary", () => {
+    const candidate = { provider: "gemini", model: "gemini-4-neon-low" };
+    expect(storedCandidate(candidate)).toEqual(candidate);
+    const cfg = emptyAgentConfig();
+    cfg.duties.worker.candidates = [candidate];
+    cfg.routes.high = { worker: [candidate] };
+    expect(isValidV5(cfg)).toBe(true);
+    saveAgentConfig(cfg);
+    expect(resolveDuty("worker").provider).toBe("gemini");
+    expect(resolveDuty("worker", undefined, { risk: "high" }).provider).toBe("gemini");
+    const run = vi.fn(() => ({ status: 0 }));
+    const report = checkAgentDuties(undefined, { duties: ["worker"], agyBin: process.execPath, run });
+    expect(report.ok).toBe(true);
+    expect(run).toHaveBeenCalledWith(process.execPath, ["--version"], expect.any(Object));
+  });
+
+  it("uses agy and encoded stdin for synchronous duty calls", () => {
+    const cfg = emptyAgentConfig();
+    cfg.duties.critic = { mode: "agent", instructions: "critic instructions", candidates: [{ provider: "gemini", model: "gemini-4-neon-low" }] };
+    saveAgentConfig(cfg);
+    const fixture = path.join(dir, "agy.mjs");
+    writeFileSync(fixture, `
+import { readFileSync } from "node:fs";
+if (process.argv.includes("--version")) process.exit(0);
+const input = JSON.parse(readFileSync(0, "utf8"));
+if (input.event !== "user" || input.message.content !== "critic instructions\\n\\nprompt") process.exit(2);
+console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "reviewed", conversation_id: "sync-test" } }));
+`);
+    const result = invokeDutySync("critic", "prompt", { agyBin: [process.execPath, fixture],
+      claudeBin: path.join(dir, "missing.exe"), cwd: dir });
+    expect(result).toMatchObject({ ok: true, text: "reviewed", profile: { provider: "gemini" } });
   });
 
   it.each([["codex", "openai"], ["claude", "anthropic"]])("applies %s to every duty and risk route", (selection, provider) => {

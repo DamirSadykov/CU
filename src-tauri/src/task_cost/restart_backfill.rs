@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use super::{
     load_run_steps,
-    restart_store::{load_params, transcript_stamp, TranscriptStamp},
+    restart_store::{load_params, TranscriptStamp},
     work_tree::{build_task_work_tree_with_index, TranscriptIndex},
 };
 use crate::board::{task_sessions, task_sessions::TaskBlock};
@@ -52,10 +52,7 @@ pub fn backfill(
         .into_iter()
         .filter(|block| block.source == "run-step" && block.to > block.from)
         .filter(|block| {
-            let Some(transcript) = transcripts.path_for_block(block) else {
-                return false;
-            };
-            let Some(stamp) = transcript_stamp(&transcript) else {
+            let Some(stamp) = transcripts.stamp_for_block(block) else {
                 return false;
             };
             !current_records.contains(&RestartRecordKey::new(&block.session, &block.task, &stamp))
@@ -154,6 +151,10 @@ mod tests {
         fs::write(&rollout, concat!(
             r#"{"sessionId":"test","requestId":"r1","completedAt":"2026-01-01T00:00:01Z","model":{"modelId":"glm-5.4"},"response":{"usage":{"inputTokens":100,"outputTokens":20}}}"#, "\n"
         )).unwrap();
+        let fragment = rollout.with_file_name("model-io-test-part2.jsonl");
+        fs::write(&fragment, concat!(
+            r#"{"sessionId":"test","requestId":"r2","completedAt":"2026-01-01T00:00:01Z","model":{"modelId":"glm-5.4"},"response":{"usage":{"inputTokens":200,"outputTokens":20}}}"#, "\n"
+        )).unwrap();
         fs::write(&transcript, concat!(
             r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-01-01T00:00:01Z","model":"gemini-2.5-pro","input_tokens":100,"output_tokens":20}"#, "\n"
         )).unwrap();
@@ -187,6 +188,20 @@ mod tests {
             }
         );
         assert_eq!(load_current_records(&paths.restart_points).len(), 2);
+        assert_eq!(
+            backfill(&paths, &task_numbers),
+            RestartBackfillResult::default()
+        );
+        fs::write(&fragment, concat!(
+            r#"{"sessionId":"test","requestId":"r2","completedAt":"2026-01-01T00:00:01Z","model":{"modelId":"glm-5.4"},"response":{"usage":{"inputTokens":2000,"outputTokens":20}}}"#, "\n"
+        )).unwrap();
+        assert_eq!(
+            backfill(&paths, &task_numbers),
+            RestartBackfillResult {
+                pending_blocks: 1,
+                calculated_tasks: 1
+            }
+        );
         assert_eq!(
             backfill(&paths, &task_numbers),
             RestartBackfillResult::default()

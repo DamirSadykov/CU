@@ -19,11 +19,13 @@ import { storedCandidate, isValidV5, migrateAgentConfig } from "./migrate.mjs";
 import { modelCatalog } from "./model-catalog.mjs";
 import { allowedModel } from "./model-choice.mjs";
 
+import { isRunnableProvider } from "./model-choice.mjs";
 export const AGENT_PROVIDER_MANIFEST = JSON.parse(
   readFileSync(new URL("./agent-providers.json", import.meta.url), "utf8"),
 );
 export const AGENT_CONFIG_VERSION = 5;
-export const PROVIDERS = Object.keys(AGENT_PROVIDER_MANIFEST.providers);
+export const PROVIDERS = Object.keys(AGENT_PROVIDER_MANIFEST.providers)
+  .filter(provider => isRunnableProvider(AGENT_PROVIDER_MANIFEST.providers[provider]));
 export const DUTIES = ["critic", "architect", "worker", "review", "retro"];
 export const STARTER_DUTIES = structuredClone(AGENT_PROVIDER_MANIFEST.duties);
 // WHO performs a duty, one field per duty, values declared per duty in the
@@ -184,6 +186,7 @@ export function checkAgentDuties(appData, {
   duties = DUTIES,
   claudeBin = process.env.CLAUDE_BIN || "claude",
   codexBin = process.env.CODEX_BIN || "codex",
+  agyBin = process.env.AGY_BIN || "agy",
   run,
   settingsPath,
   rulesFile,
@@ -193,7 +196,7 @@ export function checkAgentDuties(appData, {
     const resolved = resolveDuty(duty, appData);
     if (!resolved.runsAsAgent) continue;
     const attempts = resolved.candidates.map((candidate) => candidate.check({
-      bin: candidate.provider.engine.id === "codex" ? codexBin : claudeBin,
+      bin: candidate.provider.id === "gemini" ? agyBin : candidate.provider.engine.id === "codex" ? codexBin : claudeBin,
       run, settingsPath, rulesFile,
     }));
     results.push({ duty, ok: attempts.some((candidate) => candidate.ok), candidates: attempts });
@@ -225,12 +228,13 @@ export function invokeDutySync(duty, prompt, {
   addDirs = [],
   claudeBin = process.env.CLAUDE_BIN || "claude",
   codexBin = process.env.CODEX_BIN || "codex",
+  agyBin = process.env.AGY_BIN || "agy",
 } = {}) {
   const p = resolveDuty(duty, appData);
   if (!p.runsAsAgent || !p.model) return { skipped: true, ok: true, text: "", profile: p };
   const fallback = [];
   for (const candidate of p.candidates) {
-    const bin = candidate.provider.id === "openai" ? codexBin : claudeBin;
+    const bin = candidate.provider.id === "gemini" ? agyBin : candidate.provider.id === "openai" ? codexBin : claudeBin;
     const options = { bin, sandbox: "read-only", allowedTools: READ_ONLY_TOOLS, addDirs };
     const available = candidate.check(options);
     if (!available.ok) {
@@ -242,7 +246,7 @@ export function invokeDutySync(duty, prompt, {
     const target = resolveSpawn(file, args);
     const run = spawnSync(target.file, target.args, {
       ...target.opts,
-      cwd, input: String(fullPrompt), encoding: "utf8", windowsHide: true,
+      cwd, input: candidate.provider.engine.input ? candidate.provider.engine.input(fullPrompt) : String(fullPrompt), encoding: "utf8", windowsHide: true,
       timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, TRACKER_DUTY: p.role || duty, TRACKER_SESSION_KIND: "runner" },
     });
@@ -290,7 +294,7 @@ function cmdInit(args) {
 function cmdSet(args) {
   const { positional, flags } = parseFlags(args);
   const name = String(positional[0] || "").trim().toLowerCase();
-  if (!DUTIES.includes(name)) fail(`usage: cli agents set <${DUTIES.join("|")}> --provider anthropic|openai --model <id>`);
+  if (!DUTIES.includes(name)) fail(`usage: cli agents set <${DUTIES.join("|")}> --provider anthropic|openai|gemini --model <id>`);
   const catalogProvider = String(flags.provider || (flags.model && readAgentConfig().duties[name]?.candidates?.[0]?.provider) || "").trim().toLowerCase();
   const catalog = catalogProvider ? modelCatalog(catalogProvider) : null;
   const cfg = readAgentConfig();
@@ -386,9 +390,9 @@ function usage() {
       "  init [--force]\n" +
       "  select-provider <claude|codex|both> [--file <agents.json>]\n" +
       "  list [--json]\n" +
-      "  models <anthropic|openai> [--json]   list models from the installed CLI or fallback\n" +
+      "  models <anthropic|openai|gemini> [--json]   list models from the installed CLI or fallback\n" +
       "  check [--json]   verify engine binaries and guards before a run\n" +
-      `  set <${DUTIES.join("|")}> --provider anthropic|openai --model <id> [--mode <value>]\n` +
+      `  set <${DUTIES.join("|")}> --provider anthropic|openai|gemini --model <id> [--mode <value>]\n` +
       "             [--role <name>] [--instructions <text>] [--reasoning <level>]\n" +
       `  mode <duty> <value>   who performs the duty — ${DUTIES.map((d) => `${d}: ${dutyModes(d).join("|")}`).join("; ")}\n` +
       "  hook <critic|architect|review> <on|off>   the v3 spelling of `mode`\n" +

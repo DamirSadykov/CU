@@ -162,7 +162,7 @@ struct CachedTree {
     tree: WorkTree,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FileStamp {
     path: PathBuf,
     size: u64,
@@ -292,7 +292,7 @@ fn build_task_work_tree_inner(
     }
 
     for block in task_blocks {
-        let Some((tree, transcript, provider)) = tree_for_block(
+        let Some((tree, transcript_files, provider)) = tree_for_block(
             block,
             claude_base,
             codex_base,
@@ -313,7 +313,7 @@ fn build_task_work_tree_inner(
         let restart_point = calculate_restart_point(&tree.turns, provider, &restart_params.params);
         if let (Some(store), Some(stamp)) = (
             restart_points_path,
-            restart_store::transcript_stamp(&transcript),
+            transcript_files_stamp(&transcript_files),
         ) {
             let role = match context.role.as_ref() {
                 Some(WorkRole::Worker) => Some("worker"),
@@ -590,25 +590,24 @@ fn tree_for_block(
     zcode_base: Option<&Path>,
     gemini_base: Option<&Path>,
     transcripts: Option<&TranscriptIndex>,
-) -> Option<(WorkTree, PathBuf, RestartProvider)> {
+) -> Option<(WorkTree, Vec<PathBuf>, RestartProvider)> {
     let interval = WorkTreeInterval {
         start: Some(block.from.clone()),
         end: Some(block.to.clone()),
     };
     if let Some(index) = transcripts {
         let (path, provider) = index.get(&block.session)?;
+        let paths = index.paths_for_block(block)?;
         return match provider {
             RestartProvider::Anthropic => {
                 cached(&path, &block.session, work_tree::build_session_work_tree)
                     .ok()
-                    .map(|tree| (slice_tree(tree, &interval), path, provider))
+                    .map(|tree| (slice_tree(tree, &interval), paths, provider))
             }
             RestartProvider::Glm | RestartProvider::Gemini => {
-                cached(&path, &block.session, |path| {
-                    provider_work_tree::build_provider_work_tree(path, &block.session)
-                })
-                .ok()
-                .map(|tree| (slice_tree(tree, &interval), path, provider))
+                cached_provider(&paths, &block.session)
+                    .ok()
+                    .map(|tree| (slice_tree(tree, &interval), paths, provider))
             }
             RestartProvider::OpenAi => cached(
                 &path,
@@ -616,17 +615,15 @@ fn tree_for_block(
                 codex_work_tree::build_codex_work_tree,
             )
             .ok()
-            .map(|tree| (slice_tree(tree, &interval), path, provider)),
+            .map(|tree| (slice_tree(tree, &interval), paths, provider)),
         };
     }
-    if let Some((path, provider)) =
-        provider_transcript_path(&block.session, zcode_base, gemini_base)
+    if let Some((paths, provider)) =
+        provider_transcript_paths(&block.session, zcode_base, gemini_base)
     {
-        return cached(&path, &block.session, |path| {
-            provider_work_tree::build_provider_work_tree(path, &block.session)
-        })
-        .ok()
-        .map(|tree| (slice_tree(tree, &interval), path, provider));
+        return cached_provider(&paths, &block.session)
+            .ok()
+            .map(|tree| (slice_tree(tree, &interval), paths, provider));
     }
     if let Some(path) = claude_base.and_then(|base| cc::transcript_path(base, &block.session, None))
     {
@@ -635,7 +632,7 @@ fn tree_for_block(
             .map(|tree| {
                 (
                     slice_tree(tree, &interval),
-                    path,
+                    vec![path],
                     RestartProvider::Anthropic,
                 )
             });
@@ -647,12 +644,17 @@ fn tree_for_block(
         codex_work_tree::build_codex_work_tree,
     )
     .ok()
-    .map(|tree| (slice_tree(tree, &interval), path, RestartProvider::OpenAi))
+    .map(|tree| {
+        (
+            slice_tree(tree, &interval),
+            vec![path],
+            RestartProvider::OpenAi,
+        )
+    })
 }
 
 /// Locate the transcript selected by the same provider precedence as a task
-/// work tree.  Backfill uses this only for the cheap current-stamp check before
-/// it asks `tree_for_block` to parse the transcript.
+/// work tree.
 pub fn transcript_path_for_block(
     block: &TaskBlock,
     claude_base: Option<&Path>,
@@ -660,8 +662,8 @@ pub fn transcript_path_for_block(
     zcode_base: Option<&Path>,
     gemini_base: Option<&Path>,
 ) -> Option<PathBuf> {
-    provider_transcript_path(&block.session, zcode_base, gemini_base)
-        .map(|(path, _)| path)
+    provider_transcript_paths(&block.session, zcode_base, gemini_base)
+        .and_then(|(paths, _)| paths.into_iter().next())
         .or_else(|| {
             claude_base
                 .and_then(|base| cc::transcript_path(base, &block.session, None))
@@ -672,7 +674,7 @@ pub fn transcript_path_for_block(
 pub(crate) struct TranscriptIndex {
     claude: HashMap<String, PathBuf>,
     codex: HashMap<String, PathBuf>,
-    providers: HashMap<String, (PathBuf, RestartProvider)>,
+    providers: HashMap<String, (Vec<PathBuf>, RestartProvider)>,
 }
 
 impl TranscriptIndex {
@@ -704,19 +706,26 @@ impl TranscriptIndex {
         }
         if let Some(base) = zcode_base {
             for path in crate::analytics::glm::collect_zcode_rollouts(base) {
-                if let Some(session) = zcode_session_id(&path) {
+                for session in zcode_session_ids(&path) {
                     index
                         .providers
-                        .insert(format!("zcode:{session}"), (path, RestartProvider::Glm));
+                        .entry(format!("zcode:{session}"))
+                        .or_insert_with(|| (Vec::new(), RestartProvider::Glm))
+                        .0
+                        .push(path.clone());
                 }
             }
         }
         if let Some(base) = gemini_base {
             for (session, path) in crate::analytics::gemini::collect_transcripts(base) {
-                index
-                    .providers
-                    .insert(format!("agy:{session}"), (path, RestartProvider::Gemini));
+                index.providers.insert(
+                    format!("agy:{session}"),
+                    (vec![path], RestartProvider::Gemini),
+                );
             }
+        }
+        for (paths, _) in index.providers.values_mut() {
+            paths.sort();
         }
         index
     }
@@ -725,52 +734,76 @@ impl TranscriptIndex {
         self.get(&block.session).map(|(path, _)| path)
     }
 
+    fn paths_for_block(&self, block: &TaskBlock) -> Option<Vec<PathBuf>> {
+        self.providers
+            .get(&block.session)
+            .map(|(paths, _)| paths.clone())
+            .or_else(|| self.path_for_block(block).map(|path| vec![path]))
+    }
+
+    pub(crate) fn stamp_for_block(
+        &self,
+        block: &TaskBlock,
+    ) -> Option<restart_store::TranscriptStamp> {
+        transcript_files_stamp(&self.paths_for_block(block)?)
+    }
+
     fn get(&self, session: &str) -> Option<(PathBuf, RestartProvider)> {
-        self.providers.get(session).cloned().or_else(|| {
-            self.claude
-                .get(session)
-                .cloned()
-                .map(|path| (path, RestartProvider::Anthropic))
-                .or_else(|| {
-                    self.codex
-                        .get(session)
-                        .cloned()
-                        .map(|path| (path, RestartProvider::OpenAi))
-                })
-        })
+        self.providers
+            .get(session)
+            .and_then(|(paths, provider)| paths.first().map(|path| (path.clone(), *provider)))
+            .or_else(|| {
+                self.claude
+                    .get(session)
+                    .cloned()
+                    .map(|path| (path, RestartProvider::Anthropic))
+                    .or_else(|| {
+                        self.codex
+                            .get(session)
+                            .cloned()
+                            .map(|path| (path, RestartProvider::OpenAi))
+                    })
+            })
     }
 }
 
-fn provider_transcript_path(
+fn provider_transcript_paths(
     session: &str,
     zcode_base: Option<&Path>,
     gemini_base: Option<&Path>,
-) -> Option<(PathBuf, RestartProvider)> {
+) -> Option<(Vec<PathBuf>, RestartProvider)> {
     if let Some(id) = session.strip_prefix("zcode:") {
-        return crate::analytics::glm::collect_zcode_rollouts(zcode_base?)
+        let mut paths: Vec<_> = crate::analytics::glm::collect_zcode_rollouts(zcode_base?)
             .into_iter()
-            .find(|path| zcode_session_id(path).as_deref() == Some(id))
-            .map(|path| (path, RestartProvider::Glm));
+            .filter(|path| zcode_session_ids(path).iter().any(|session| session == id))
+            .collect();
+        paths.sort();
+        return (!paths.is_empty()).then_some((paths, RestartProvider::Glm));
     }
     if let Some(id) = session.strip_prefix("agy:") {
         return crate::analytics::gemini::collect_transcripts(gemini_base?)
             .into_iter()
             .find(|(candidate, _)| candidate == id)
-            .map(|(_, path)| (path, RestartProvider::Gemini));
+            .map(|(_, path)| (vec![path], RestartProvider::Gemini));
     }
     None
 }
 
-fn zcode_session_id(path: &Path) -> Option<String> {
+fn zcode_session_ids(path: &Path) -> Vec<String> {
     use std::io::{BufRead, BufReader};
-    let file = std::fs::File::open(path).ok()?;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
     BufReader::new(file)
         .lines()
         .map_while(Result::ok)
-        .find_map(|line| {
+        .filter_map(|line| {
             let record: serde_json::Value = serde_json::from_str(&line).ok()?;
             record.get("sessionId")?.as_str().map(str::to_string)
         })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn index_claude_transcripts(base: &Path, out: &mut HashMap<String, PathBuf>) {
@@ -849,6 +882,47 @@ where
     F: FnOnce(&Path) -> Result<WorkTree, String>,
 {
     let files = cache_files(path)?;
+    cached_files(path, session, files, || build(path))
+}
+
+fn cached_provider(paths: &[PathBuf], session: &str) -> Result<WorkTree, String> {
+    let path = paths.first().ok_or("no transcript files")?;
+    let files = paths
+        .iter()
+        .map(|path| file_stamp(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    cached_files(path, session, files, || {
+        provider_work_tree::build_provider_work_tree_files(paths, session)
+    })
+}
+
+fn transcript_files_stamp(paths: &[PathBuf]) -> Option<restart_store::TranscriptStamp> {
+    use std::hash::{Hash, Hasher};
+    if paths.len() == 1 {
+        return restart_store::transcript_stamp(&paths[0]);
+    }
+    let files = paths
+        .iter()
+        .map(|path| file_stamp(path))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    files.hash(&mut hash);
+    Some(restart_store::TranscriptStamp {
+        size: files.iter().map(|file| file.size).sum(),
+        mtime_ns: u128::from(hash.finish()),
+    })
+}
+
+fn cached_files<F>(
+    path: &Path,
+    session: &str,
+    files: Vec<FileStamp>,
+    build: F,
+) -> Result<WorkTree, String>
+where
+    F: FnOnce() -> Result<WorkTree, String>,
+{
     let key = (path.to_path_buf(), session.to_string());
     if let Some(hit) = cache()
         .lock()
@@ -858,7 +932,7 @@ where
     {
         return Ok(hit.tree.clone());
     }
-    let tree = build(path)?;
+    let tree = build()?;
     cache().lock().unwrap().insert(
         key,
         CachedTree {
@@ -990,6 +1064,106 @@ fn rollout_session_id_from_name(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zcode_merges_fragments_and_indexes_every_session_in_a_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "task-work-tree-zcode-fragments-{}",
+            std::process::id()
+        ));
+        let rollout = dir.join("cli/rollout");
+        std::fs::create_dir_all(&rollout).unwrap();
+        let first = rollout.join("a.jsonl");
+        let second = rollout.join("b.jsonl");
+        let record = |session: &str, id: &str, second: u32, tokens: u32| {
+            serde_json::json!({
+                "sessionId": session, "requestId": id,
+                "completedAt": format!("2026-01-01T00:00:{second:02}Z"),
+                "model": {"modelId": "glm-5.4"},
+                "response": {"usage": {"inputTokens": tokens, "outputTokens": 10}}
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &first,
+            record("other", "x", 1, 900) + &record("split", "r2", 2, 100),
+        )
+        .unwrap();
+        std::fs::write(
+            &second,
+            record("split", "r1", 1, 200) + &record("split", "r2", 2, 300),
+        )
+        .unwrap();
+        let block = TaskBlock {
+            task: "task".into(),
+            session: "zcode:split".into(),
+            from: "2026-01-01T00:00:00Z".into(),
+            to: "2026-01-01T00:00:59Z".into(),
+            explicit: true,
+            source: "run-step".into(),
+            project: None,
+        };
+        let index = TranscriptIndex::build(None, None, Some(&dir), None);
+        assert_eq!(
+            index.paths_for_block(&block).unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        let direct = tree_for_block(&block, None, None, Some(&dir), None, None)
+            .unwrap()
+            .0;
+        let indexed = tree_for_block(&block, None, None, Some(&dir), None, Some(&index))
+            .unwrap()
+            .0;
+        assert_eq!(direct, indexed);
+        assert_eq!(
+            direct
+                .turns
+                .iter()
+                .map(|turn| turn.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1", "r2"]
+        );
+        assert_eq!(direct.input_tokens, 500);
+        assert_eq!(direct.output_tokens, 20);
+        let other = TaskBlock {
+            session: "zcode:other".into(),
+            ..block.clone()
+        };
+        assert_eq!(
+            tree_for_block(&other, None, None, Some(&dir), None, Some(&index))
+                .unwrap()
+                .0
+                .turns[0]
+                .id,
+            "x"
+        );
+        let before = index.stamp_for_block(&block).unwrap();
+        std::fs::write(
+            &second,
+            record("split", "r1", 1, 2000) + &record("split", "r2", 2, 300),
+        )
+        .unwrap();
+        let after = index.stamp_for_block(&block).unwrap();
+        assert_ne!((before.size, before.mtime_ns), (after.size, after.mtime_ns));
+        let updated = tree_for_block(&block, None, None, Some(&dir), None, Some(&index))
+            .unwrap()
+            .0;
+        assert_eq!(updated.input_tokens, 2300);
+        let third = rollout.join("c.jsonl");
+        std::fs::write(&third, record("split", "r3", 3, 400)).unwrap();
+        let index = TranscriptIndex::build(None, None, Some(&dir), None);
+        let added = index.stamp_for_block(&block).unwrap();
+        assert_ne!((after.size, after.mtime_ns), (added.size, added.mtime_ns));
+        assert_eq!(
+            tree_for_block(&block, None, None, Some(&dir), None, Some(&index))
+                .unwrap()
+                .0
+                .input_tokens,
+            2700
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn glm_and_gemini_traces_match_indexed_backfill_and_slice_task_intervals() {

@@ -48,7 +48,7 @@ export class Candidate {
     const baseEnv = call.env === undefined ? process.env : call.env;
     const env = { ...baseEnv, ...guardSession?.env, TRACKER_DUTY: call.role || call.duty || "worker", TRACKER_SESSION_KIND: "runner" };
     let run;
-    try { run = await (call.spawn || capture)(file, args, { ...call, input: call.prompt ?? call.input, env, onStdout }); }
+    try { run = await (call.spawn || capture)(file, args, { ...call, input: engine.input ? engine.input(call.prompt ?? call.input) : call.prompt ?? call.input, env, onStdout }); }
     catch (error) { run = { code: null, error, stdout: "", stderr: "", timedOut: false }; }
     finally {
       if (guardSession) {

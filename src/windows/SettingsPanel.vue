@@ -30,7 +30,7 @@ import EnrollmentPanel from "../external/EnrollmentPanel.vue";
 import WorkflowGraph from "../process/WorkflowGraph.vue";
 import WorkModeFlow from "./WorkModeFlow.vue";
 import agentProviderManifest from "../../scripts/cli/agents/agent-providers.json";
-import { validModelId, allowedModel, fallbackCatalog, type AgentModelCatalog } from "../../scripts/cli/agents/model-choice.mjs";
+import { validModelId, allowedModel, fallbackCatalog, isRunnableProvider, type AgentModelCatalog } from "../../scripts/cli/agents/model-choice.mjs";
 import { dutyModeReader } from "../../scripts/cli/agents/duty-mode.mjs";
 import { loadSettingsStoreForWrite } from "../kernel/settingsStore";
 import type { QuietHoursSetting, RuntimeInsightsSetting, SpecsSetting } from "../kernel/settingsStore";
@@ -389,7 +389,8 @@ const agentProfiles = ref<AgentProfileForm[]>([]);
 const storedAgentDuties = ref<Record<string, Record<string, unknown>>>({});
 const agentConfigMsg = ref("");
 const dutyModes = agentProviderManifest.modes as Record<AgentProfileForm["duty"], string[]>;
-const providerNames = Object.keys(agentProviderManifest.providers) as AgentProvider[];
+const providerNames = (Object.keys(agentProviderManifest.providers) as AgentProvider[])
+  .filter(provider => isRunnableProvider(agentProviderManifest.providers[provider]));
 function fallbackModels(provider: AgentProvider): AgentModelCatalog {
   return fallbackCatalog(agentProviderManifest.providers[provider]);
 }
@@ -536,6 +537,7 @@ async function saveAgentProfiles() {
     const starter = starterAgents.find(s => s.duty === p.duty)!;
     const original = normalizeAgentProfile(storedAgentDuties.value[p.duty], starter).candidates;
     const candidates = p.candidates.map((candidate, index) => {
+      if (!providerNames.includes(candidate.provider)) return null;
       const model = candidate.model.trim();
       if (!allowedModel(candidate.provider, model, catalogs.value[candidate.provider].models, original[index])
         && !starter.candidates.some(s => s.provider === candidate.provider && s.model === model)) return null;

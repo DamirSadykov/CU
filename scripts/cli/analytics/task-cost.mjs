@@ -466,6 +466,7 @@ function evidenceAdapter() {
 export function parseCodexEvidence(raw) {
   const adapter = evidenceAdapter();
   const running = new Map();
+  const cells = new Map();
   const polls = new Map();
   for (const rec of jsonLines(raw)) {
     const p = rec.payload;
@@ -481,6 +482,7 @@ export function parseCodexEvidence(raw) {
     } else if (p.type === "function_call" || p.type === "custom_tool_call") {
       const args = decoded(p.type === "custom_tool_call" ? p.input : p.arguments);
       if (String(p.name).endsWith("write_stdin") && args?.session_id != null) polls.set(p.call_id, running.get(String(args.session_id)));
+      if (String(p.name).endsWith("wait") && args?.cell_id != null) polls.set(p.call_id, cells.get(String(args.cell_id)));
       adapter.call({ ...p, arguments: args }, rec.timestamp);
     } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
       const id = polls.get(p.call_id) || p.call_id;
@@ -488,6 +490,8 @@ export function parseCodexEvidence(raw) {
       const output = decoded(p.output);
       const sessionId = output?.session_id ?? (typeof output === "string" ? output.match(/Process running with session ID (\d+)/i)?.[1] : null);
       if (sessionId != null) running.set(String(sessionId), id);
+      const cellId = output?.cell_id ?? (typeof output === "string" ? output.match(/Script running with cell ID (\S+)/i)?.[1] : null);
+      if (cellId != null) cells.set(String(cellId), id);
     }
   }
   return adapter.finish();
