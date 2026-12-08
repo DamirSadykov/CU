@@ -2,6 +2,8 @@
   "version": 3,
   "providers": {
     "anthropic": {
+      "tos_allows_cli": true,
+      "has_engine": true,
       "label": "Anthropic",
       "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"],
       "aliases": {
@@ -11,14 +13,20 @@
       }
     },
     "openai": {
+      "tos_allows_cli": true,
+      "has_engine": true,
       "label": "OpenAI",
       "models": ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]
     },
     "glm": {
+      "tos_allows_cli": false,
+      "has_engine": false,
       "label": "GLM (ZCode)",
       "models": ["glm-5.1", "glm-5", "glm-4.7", "glm-4.5-air"]
     },
     "gemini": {
+      "tos_allows_cli": true,
+      "has_engine": true,
       "label": "Gemini (Antigravity)",
       "models": ["gemini-3-pro", "gemini-3-flash", "gemini-2.5-pro", "gemini-2.5-flash"]
     }

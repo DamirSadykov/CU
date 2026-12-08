@@ -7,15 +7,18 @@ export { Candidate, createCandidate, runCandidate } from "../models/candidate.mj
 export { openAiCost } from "../models/providers.mjs";
 
 import { claudeCodeArgv, normalizeClaudeResult } from "../models/claude-code.mjs";
+import { agyArgv, parseAgyResult } from "../models/agy.mjs";
 import { codexArgv, parseCodexResult } from "../models/codex.mjs";
 
 export function providerArgv(profile, options = {}) {
+  if (profile?.provider === "gemini") return agyArgv(profile, options);
   return String(profile?.provider || "").toLowerCase() === "openai"
     ? codexArgv(profile, options)
     : claudeCodeArgv(profile, options);
 }
 
 export function parseProviderResult(provider, stdout) {
+  if (provider === "gemini") return parseAgyResult(stdout);
   return String(provider || "").toLowerCase() === "openai"
     ? parseCodexResult(stdout)
     : normalizeClaudeResult(stdout);

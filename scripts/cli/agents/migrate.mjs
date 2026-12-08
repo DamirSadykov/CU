@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { dutyModeReader } from "./duty-mode.mjs";
-import { validModelId } from "./model-choice.mjs";
+import { isRunnableProvider, validModelId } from "./model-choice.mjs";
 
 const manifest = JSON.parse(readFileSync(new URL("./agent-providers.json", import.meta.url), "utf8"));
 const mode = dutyModeReader(manifest);
@@ -26,7 +26,7 @@ export function storedCandidate(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const provider = String(value.provider || "").trim().toLowerCase();
   const model = value.model;
-  if (!validModelId(provider, model)) return null;
+  if (!isRunnableProvider(manifest.providers[provider]) || !validModelId(provider, model)) return null;
   const out = { ...value, provider, model };
   const effort = String(value.reasoning_effort || "").trim();
   if (effort) out.reasoning_effort = effort;

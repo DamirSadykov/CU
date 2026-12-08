@@ -1,3 +1,7 @@
+export function isRunnableProvider(config) {
+  return Boolean(config?.tos_allows_cli && config?.has_engine);
+}
+
 export function fallbackCatalog(config) {
   return { source: "fallback", models: [...config.models, ...Object.keys(config.aliases ?? {})] };
 }

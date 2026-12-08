@@ -66,6 +66,7 @@ export function architectGateState(appData, {
   resolve = resolveDuty,
   claudeBin = process.env.CLAUDE_BIN || "claude",
   codexBin = process.env.CODEX_BIN || "codex",
+  agyBin = process.env.AGY_BIN || "agy",
   run,
   settingsPath,
   rulesFile,
@@ -88,7 +89,7 @@ export function architectGateState(appData, {
   for (const candidate of duty.candidates || []) {
     let checked;
     try {
-      const bin = candidate.provider.engine.id === "codex" ? codexBin : claudeBin;
+      const bin = candidate.provider.id === "gemini" ? agyBin : candidate.provider.engine.id === "codex" ? codexBin : claudeBin;
       checked = candidate.check({
         bin,
         run,
@@ -451,7 +452,7 @@ function invokeAvailableArchitect(gate, prompt, { cwd = process.cwd(), timeoutMs
   const run = spawnSync(target.file, target.args, {
     ...target.opts,
     cwd,
-    input: fullPrompt,
+    input: candidate.provider.engine.input ? candidate.provider.engine.input(fullPrompt) : fullPrompt,
     encoding: "utf8",
     windowsHide: true,
     timeout: timeoutMs,
